@@ -40,6 +40,8 @@ import (
 	isilonfs "github.com/dell/csi-powerscale/v2/common/utils/powerscale-fs"
 	csiutils "github.com/dell/csi-powerscale/v2/csi-utils"
 	csmlog "github.com/dell/csmlog"
+	isi "github.com/dell/gopowerscale"
+	isiApi "github.com/dell/gopowerscale/api"
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -54,6 +56,11 @@ var (
 	// test mocking without an interface.
 	setVolumeGroupOwnershipFunc = func(isiConfig *IsilonClusterConfig) func(context.Context, string, string, int, bool) (*SetVolumeGroupOwnershipResult, error) {
 		return isiConfig.isiSvc.SetVolumeGroupOwnershipByPath
+	}
+	// getExportByIDWithZoneFunc looks up the export of a volume. It is a package-level var to allow
+	// test mocking without an interface.
+	getExportByIDWithZoneFunc = func(isiConfig *IsilonClusterConfig) func(context.Context, int, string) (isi.Export, error) {
+		return isiConfig.isiSvc.GetExportByIDWithZone
 	}
 	getIsVolumeMounted = isVolumeMounted
 	getOsReadDir       = os.ReadDir
@@ -317,7 +324,8 @@ func (s *service) NodeStageVolume(
 	}
 
 	var nfsExportURL string
-	var mountPath string
+	// mountPath is the export path mounted on the staging path.
+	mountPath := exportPath
 
 	if isDirectoryBacked {
 		// Directory-backed: mount subdirectory
@@ -357,6 +365,12 @@ func (s *service) NodeStageVolume(
 		}
 		csmlog.WithContext(ctx).WithFields(logFields).Info("NodeStageVolume: mounting export-backed volume")
 	}
+
+	unlockStaging, err := lockMountPath(ctx, stagingPath)
+	if err != nil {
+		return nil, err
+	}
+	defer unlockStaging()
 
 	// Perform network mount to staging path
 	// Apply TLS handshake timeout for mTLS mounts
@@ -423,6 +437,9 @@ func (s *service) NodeStageVolume(
 			}
 		}
 
+		if status.Code(err) == codes.FailedPrecondition {
+			return nil, err
+		}
 		return nil, status.Errorf(codes.Internal, "failed to mount volume at staging path: %v", err)
 	}
 
@@ -446,11 +463,11 @@ func (s *service) NodeStageVolume(
 	if fsGroup := req.GetVolumeCapability().GetMount().GetVolumeMountGroup(); fsGroup != "" {
 		gid, err := strconv.Atoi(fsGroup)
 		if err != nil {
-			// Unmount on error using volName as filterStr
+			// Unmount the export this request mounted on the staging path.
 			_ = unpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{
 				VolumeId:   req.GetVolumeId(),
 				TargetPath: stagingPath,
-			}, volName)
+			}, volName, knownExportPaths(mountPath))
 			return nil, status.Errorf(codes.InvalidArgument,
 				"invalid fsGroup value '%s': %v", fsGroup, err)
 		}
@@ -463,11 +480,11 @@ func (s *service) NodeStageVolume(
 			// Set group=<fsGroup> and mode 2770 via the OneFS management API.
 			result, err := setVolumeGroupOwnershipFunc(isiConfig)(ctx, sharedExportPath, directoryPath, gid, isClone)
 			if err != nil {
-				// Unmount on error using volName as filterStr
+				// Unmount the export this request mounted on the staging path.
 				_ = unpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{
 					VolumeId:   req.GetVolumeId(),
 					TargetPath: stagingPath,
-				}, volName)
+				}, volName, knownExportPaths(mountPath))
 				return nil, status.Errorf(codes.Internal,
 					"failed to apply fsGroup ownership: %v", err)
 			}
@@ -940,6 +957,52 @@ func (s *service) applySequentialFSGroupChown(ctx context.Context, stagingPath s
 	return nil
 }
 
+// volumeExportPaths returns the normalized NFS export paths that the volume volumeID is mounted from:
+// the paths of its export for an export-backed volume or a read-only volume from a snapshot (whose
+// export is on the snapshot path), and the volume directory under each path of the shared export for
+// a directory-backed volume. A legacy volume ID that is only the volume name has no export ID; such a
+// volume is the directory of that name under the configured isiPath. Only an NFS mount of one of these
+// exact paths belongs to the volume; a match on the volume name alone never proves ownership.
+func (s *service) volumeExportPaths(ctx context.Context, isiConfig *IsilonClusterConfig, volumeID string) ([]string, error) {
+	volName, exportID, accessZone, _, provisioningMode, err := id.ParseVolumeIDWithMode(ctx, volumeID)
+	if err != nil && !strings.Contains(volumeID, id.VolumeIDSeparator) && volumeID != "" {
+		return []string{filepath.Clean(isilonfs.GetPathForVolume(s.getIsiPathForVolumeFromClusterConfig(isiConfig), volumeID))}, nil
+	}
+	if err != nil || volName == "" || (exportID == 0 && accessZone == "") {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"the NFS export of volume '%s' cannot be determined from its volume ID, so its mounts cannot be verified and nothing was unmounted", volumeID)
+	}
+	export, err := getExportByIDWithZoneFunc(isiConfig)(ctx, exportID, accessZone)
+	if err != nil {
+		var jsonErr *isiApi.JSONError
+		if errors.As(err, &jsonErr) && jsonErr.StatusCode == 404 {
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"export %d of volume '%s' no longer exists in access zone '%s', so the mounts of the volume cannot be verified and nothing was unmounted",
+				exportID, volumeID, accessZone)
+		}
+		return nil, status.Errorf(codes.Unavailable,
+			"could not look up export %d of volume '%s' in access zone '%s' to verify its mounts, so nothing was unmounted: %v",
+			exportID, volumeID, accessZone, err)
+	}
+	var paths []string
+	if export != nil && export.Paths != nil {
+		for _, p := range *export.Paths {
+			if p == "" {
+				continue
+			}
+			if provisioningMode == id.ProvisioningModeDirectory {
+				p = isilonfs.GetPathForVolume(p, volName)
+			}
+			paths = append(paths, filepath.Clean(p))
+		}
+	}
+	if len(paths) == 0 {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"export %d of volume '%s' has no path, so the mounts of the volume cannot be verified and nothing was unmounted", exportID, volumeID)
+	}
+	return paths, nil
+}
+
 func (s *service) NodeUnstageVolume(
 	ctx context.Context,
 	req *csi.NodeUnstageVolumeRequest) (
@@ -970,14 +1033,37 @@ func (s *service) NodeUnstageVolume(
 		"stagingPath": stagingPath,
 	}).Info("NodeUnstageVolume: unmounting staging path")
 
-	// Unmount staging path using volName as filterStr (not full volumeID).
-	// This matches NodeUnpublishVolume behavior and ensures isVolumeMounted
-	// can correctly detect the mount by matching against the NFS device path.
+	unlockStaging, err := lockMountPath(ctx, stagingPath)
+	if err != nil {
+		return nil, err
+	}
+	defer unlockStaging()
+
+	// The staging mount belongs to the volume only when it is an NFS mount of the volume's export
+	// path. The array is contacted only when the staging path holds a mount.
+	exportPaths := func(ctx context.Context) ([]string, error) {
+		_, _, _, clusterName, _ := id.ParseNormalizedVolumeID(ctx, req.GetVolumeId())
+		isiConfig, err := s.getIsilonConfig(ctx, &clusterName)
+		if err != nil {
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"cannot verify the mounts of volume '%s', so nothing was unmounted: %v", req.GetVolumeId(), err)
+		}
+		if err := s.autoProbe(ctx, isiConfig); err != nil {
+			return nil, err
+		}
+		return s.volumeExportPaths(ctx, isiConfig, req.GetVolumeId())
+	}
 	if err := unpublishVolume(ctx, &csi.NodeUnpublishVolumeRequest{
 		VolumeId:   req.GetVolumeId(),
 		TargetPath: stagingPath,
-	}, volName); err != nil {
-		return nil, status.Errorf(codes.Internal, "failed to unmount staging path: %v", err)
+	}, volName, exportPaths); err != nil {
+		// Keep the code of the cause: a mount conflict is FailedPrecondition, not Internal.
+		code := codes.Internal
+		st, ok := status.FromError(err)
+		if ok {
+			code = st.Code()
+		}
+		return nil, status.Errorf(code, "failed to unmount staging path: %s", st.Message())
 	}
 
 	return &csi.NodeUnstageVolumeResponse{}, nil
@@ -1184,6 +1270,58 @@ func (s *service) NodePublishVolume(
 		publishFields["StagingPath"] = stagingPath
 		publishFields["MountType"] = "bind"
 
+		// Serialize with other publishes, NodeStageVolume and NodeUnstageVolume of this staging path so
+		// the staging check, re-staging and bind below cannot interleave with another request.
+		unlockStaging, err := lockMountPath(ctx, stagingPath)
+		if err != nil {
+			return nil, err
+		}
+		defer unlockStaging()
+
+		// Never bind-mount, or change ownership of, a staging directory that is not an active mount of
+		// this volume's export. A missing staging mount happens when kubelet skips NodeStageVolume for a
+		// volume that was mounted by an older driver version or whose staging mount was lost: restore it
+		// so the empty directory is never exposed to the pod. Anything else mounted on the staging path
+		// is not this volume and is neither used nor removed.
+		exportURL := isiConfig.isiSvc.GetNFSExportURLForPath(mountTarget, path)
+		stagingMounts, err := mountsAt(ctx, stagingPath)
+		if err != nil {
+			return nil, err
+		}
+		// mountsAt intentionally omits pseudo-filesystems such as tmpfs and overlay. Check the raw
+		// mount table before treating zero visible layers as a missing staging mount; otherwise the
+		// driver could re-stage over a foreign hidden mount.
+		if err := ensureNoUnlistedLayers(ctx, stagingPath, len(stagingMounts)); err != nil {
+			return nil, err
+		}
+		if len(stagingMounts) == 0 {
+			csmlog.WithContext(ctx).WithFields(publishFields).Warn("NodePublishVolume: staging path is not mounted, re-staging NFS export before bind-mount")
+			stageCtx, stageCancel := CreateMountTimeoutContext(ctx, nfsTransportSecurity)
+			defer stageCancel()
+			if err := publishVolume(stageCtx, &csi.NodePublishVolumeRequest{
+				VolumeId:         req.GetVolumeId(),
+				TargetPath:       stagingPath,
+				VolumeCapability: req.GetVolumeCapability(),
+				VolumeContext:    volumeContext,
+			}, exportURL); err != nil {
+				return nil, status.Errorf(codes.Internal, "staging path '%s' is not mounted and re-staging failed: %v", stagingPath, err)
+			}
+			if stagingMounts, err = mountsAt(ctx, stagingPath); err != nil {
+				return nil, err
+			}
+			if len(stagingMounts) == 0 {
+				return nil, status.Errorf(codes.Internal, "staging path '%s' is still not mounted after re-staging '%s'", stagingPath, exportURL)
+			}
+			if err := ensureNoUnlistedLayers(ctx, stagingPath, len(stagingMounts)); err != nil {
+				return nil, err
+			}
+		}
+		if top := stagingMounts[len(stagingMounts)-1]; !isNFSMountOf(top, exportURL) {
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"staging path '%s' holds a mount of '%s' (%s) instead of NFS export '%s'; it is left in place",
+				stagingPath, top.Device, top.Type, exportURL)
+		}
+
 		// Extract mount options and readonly flag (mirrors publishVolume logic)
 		// Note: VolumeCapability and Mount already validated at function entry (lines 989-994)
 
@@ -1205,23 +1343,11 @@ func (s *service) NodePublishVolume(
 			}
 		}
 
-		// Start with user-provided mount flags
-		mntOptions := mntVol.GetMountFlags()
-
-		// Add readonly flag if requested
 		roFlag := req.GetReadonly()
 		if roFlag {
-			mntOptions = append(mntOptions, "ro")
 			publishFields["ReadOnly"] = true
-		} else {
-			mntOptions = append(mntOptions, "rw")
 		}
-
-		// Always include "bind" for bind-mounts
-		mntOptions = append(mntOptions, "bind")
-
-		publishFields["MountOptions"] = mntOptions
-		csmlog.WithContext(ctx).WithFields(publishFields).Info("NodePublishVolume: performing bind-mount from staging path")
+		publishFields["MountOptions"] = bindRemountOptions(mntVol.GetMountFlags(), roFlag)
 
 		// Create target directory
 		targetPath := req.GetTargetPath()
@@ -1229,9 +1355,35 @@ func (s *service) NodePublishVolume(
 			return nil, status.Errorf(codes.FailedPrecondition, "could not create target path '%s': %v", targetPath, err)
 		}
 
-		// Perform bind-mount with correct options
-		mountFunc := getMountFunc()
-		if err := mountFunc(ctx, stagingPath, targetPath, "", mntOptions...); err != nil {
+		unlockTarget, err := lockMountPath(ctx, targetPath)
+		if err != nil {
+			return nil, err
+		}
+		defer unlockTarget()
+
+		// A retried publish must not stack another mount on the target: reuse a matching bind, replace
+		// leaked layers of this export, and refuse to touch anything that is not this volume.
+		alreadyMounted, err := prepareBindTarget(ctx, targetPath, exportURL, mntVol.GetMountFlags(), roFlag)
+		if err != nil {
+			return nil, err
+		}
+		if alreadyMounted {
+			csmlog.WithContext(ctx).WithFields(publishFields).Info("NodePublishVolume: target is already bind-mounted from the staged export")
+			return &csi.NodePublishVolumeResponse{}, nil
+		}
+
+		csmlog.WithContext(ctx).WithFields(publishFields).Info("NodePublishVolume: performing bind-mount from staging path")
+		if err := bindMountFunc(ctx, stagingPath, targetPath, mntVol.GetMountFlags(), roFlag); err != nil {
+			// The target was empty before the bind and is locked, so every layer on it now was created
+			// by this request.
+			cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), bindRollbackTimeout)
+			defer cancelCleanup()
+			if cErr := unmountAllLayers(cleanupCtx, targetPath); cErr != nil {
+				csmlog.WithContext(ctx).Errorf("failed to clean up target '%s' after a failed publish: %v", targetPath, cErr)
+				return nil, status.Errorf(codes.Internal,
+					"failed to bind-mount from staging path: %v; cleanup of target '%s' also failed and mounts may remain: %v",
+					err, targetPath, cErr)
+			}
 			return nil, status.Errorf(codes.Internal, "failed to bind-mount from staging path: %v", err)
 		}
 
@@ -1341,7 +1493,7 @@ func (s *service) NodeUnpublishVolume(
 	}
 	csmlog.WithContext(ctx).Infof("The volume ID fetched from NodeUnPublish req is %s", volID)
 
-	volName, exportID, accessZone, clusterName, _ := id.ParseNormalizedVolumeID(ctx, req.GetVolumeId())
+	volName, _, _, clusterName, _ := id.ParseNormalizedVolumeID(ctx, req.GetVolumeId())
 	if volName == "" {
 		volName = volID
 	}
@@ -1380,34 +1532,29 @@ func (s *service) NodeUnpublishVolume(
 		}
 	}
 
-	var isExportIDEmpty bool
-	if exportID == 0 && accessZone == "" {
-		isExportIDEmpty = true
-	}
-
 	csmlog.WithContext(ctx).Infof("Ephemeral volume check: %t", isEphemeralVolume)
 
-	// Check if it is a RO volume from snapshot
-	// We need not execute this logic for ephemeral volumes.
-	if !isExportIDEmpty {
-		export, err := isiConfig.isiSvc.GetExportByIDWithZone(ctx, exportID, accessZone)
-		if err != nil {
-			// Export doesn't exist - this is OK during unpublish
-			// Log it but don't fail the operation
-			csmlog.WithContext(ctx).Infof("Export ID %d not found during unpublish (may already be cleaned up): %v", exportID, err)
-			// Continue with unpublish using just the volume name
-		} else if export != nil && export.Paths != nil && len(*export.Paths) > 0 {
-			exportPath := (*export.Paths)[0]
-			isROVolumeFromSnapshot := isiConfig.isiSvc.isROVolumeFromSnapshot(exportPath, accessZone)
-			// If it is a RO volume from snapshot
-			if isROVolumeFromSnapshot {
-				volName = exportPath
-			}
-		}
+	// A target layer belongs to the volume only when it is an NFS mount of the volume's export path
+	// (the snapshot path for a read-only volume from a snapshot). An ephemeral volume is mounted from
+	// the volume whose ID is stored in its lock file. The export is looked up only when the target
+	// holds a mount.
+	ownerID := volID
+	if isEphemeralVolume {
+		ownerID = string(data)
+	}
+	exportPaths := func(ctx context.Context) ([]string, error) {
+		return s.volumeExportPaths(ctx, isiConfig, ownerID)
 	}
 
-	if err := unpublishVolume(ctx, req, volName); err != nil {
-		csmlog.WithContext(ctx).Errorf("Error while calling Unbuplish Volume %v", err.Error())
+	if target := req.GetTargetPath(); target != "" {
+		unlockTarget, err := lockMountPath(ctx, target)
+		if err != nil {
+			return nil, err
+		}
+		defer unlockTarget()
+	}
+	if err := unpublishVolume(ctx, req, volName, exportPaths); err != nil {
+		csmlog.WithContext(ctx).Errorf("Error while calling Unpublish Volume %v", err.Error())
 		return nil, err
 	}
 
@@ -1642,7 +1789,7 @@ func (s *service) NodeGetVolumeStats(
 		EndpointPort:              isiConfig.EndpointPort,
 		MountEndpoint:             isiConfig.MountEndpoint,
 		EndpointURL:               isiConfig.EndpointURL,
-		accessZone:                isiConfig.accessZone,
+		AccessZone:                isiConfig.AccessZone,
 		User:                      isiConfig.User,
 		Password:                  isiConfig.Password,
 		SkipCertificateValidation: isiConfig.SkipCertificateValidation,
@@ -1651,6 +1798,7 @@ func (s *service) NodeGetVolumeStats(
 		IsDefault:                 isiConfig.IsDefault,
 		ReplicationCertificateID:  isiConfig.ReplicationCertificateID,
 		IgnoreUnresolvableHosts:   isiConfig.IgnoreUnresolvableHosts,
+		ZoneAwareSnapshot:         isiConfig.ZoneAwareSnapshot,
 		isiSvc:                    isiConfig.isiSvc,
 	}
 

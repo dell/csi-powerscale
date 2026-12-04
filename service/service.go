@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -181,6 +182,7 @@ type service struct {
 	statisticsCounter           int
 	isiClusters                 *sync.Map
 	defaultIsiClusterName       string
+	configMu                    sync.RWMutex
 	azReconcileInterval         time.Duration
 	updateAZReconcileIntervalCh chan time.Duration
 	reconcile                   azReconcile
@@ -212,7 +214,7 @@ type IsilonClusterConfig struct {
 	EndpointPort              string `yaml:"endpointPort,omitempty"`
 	MountEndpoint             string `yaml:"mountEndpoint,omitempty"` // This field is used to retain the orignal Endpoint after CSM-Authorization has been injected
 	EndpointURL               string
-	accessZone                string `yaml:"accessZone,omitempty"`
+	AccessZone                string `yaml:"accessZone,omitempty"`
 	User                      string `yaml:"username"`
 	Password                  string `yaml:"password"`
 	SkipCertificateValidation *bool  `yaml:"skipCertificateValidation,omitempty"`
@@ -222,13 +224,130 @@ type IsilonClusterConfig struct {
 	ReplicationCertificateID  string `yaml:"replicationCertificateID,omitempty"`
 	IgnoreUnresolvableHosts   *bool  `yaml:"ignoreUnresolvableHosts,omitempty"`
 	NFSMountFQDN              string `yaml:"nfsMountFQDN,omitempty"`
-	isiSvc                    *isiService
+	// ZoneAwareQuota is the single per-cluster opt-in for zone-scoped quota
+	// behavior (ER-K8S-BR71972-001). A non-nil value is authoritative; an omitted
+	// (nil) field resolves to false via isZoneAwareQuotaEnabled(). There is no
+	// environment-variable or config-loading fallback, so it is intentionally not
+	// defaulted during secret load.
+	ZoneAwareQuota    *bool `yaml:"zoneAwareQuota,omitempty"`
+	ZoneAwareSnapshot *bool `yaml:"zoneAwareSnapshot,omitempty"`
+	isiSvc            *isiService
+	zonePaths         *zonePathCache
+}
+
+func (svc *isiService) String() string {
+	if svc == nil {
+		return "<nil>"
+	}
+	return fmt.Sprintf("&{%s %v}", svc.endpoint, svc.client)
+}
+
+// zonePathCache holds the access zone name-to-base-path mappings of one PowerScale
+// cluster. It is populated when the cluster configuration is loaded or reloaded.
+type zonePathCache struct {
+	mu          sync.RWMutex
+	paths       map[string]string
+	lastRefresh time.Time
+}
+
+func (c *zonePathCache) set(paths map[string]string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.paths = paths
+	c.lastRefresh = time.Now()
+}
+
+func (c *zonePathCache) entries() map[string]string {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	res := make(map[string]string, len(c.paths))
+	for k, v := range c.paths {
+		res[k] = v
+	}
+	return res
+}
+
+// resolveZoneFromPath returns the access zone whose base path is the longest prefix of
+// path. ok is false when no cached zone contains the path.
+func (c *IsilonClusterConfig) resolveZoneFromPath(path string) (zoneName, zonePath string, ok bool) {
+	cleanPath := filepath.Clean(path)
+	for name, base := range c.zonePaths.entries() {
+		base = filepath.Clean(base)
+		if (cleanPath == base || strings.HasPrefix(cleanPath, base+"/")) && len(base) > len(zonePath) {
+			zoneName, zonePath, ok = name, base, true
+		}
+	}
+	if !ok && c.zonePaths != nil {
+		c.zonePaths.mu.RLock()
+		shouldRefresh := time.Since(c.zonePaths.lastRefresh) > 10*time.Second
+		c.zonePaths.mu.RUnlock()
+		if shouldRefresh {
+			refreshZonePaths(context.Background(), c)
+			for name, base := range c.zonePaths.entries() {
+				base = filepath.Clean(base)
+				if (cleanPath == base || strings.HasPrefix(cleanPath, base+"/")) && len(base) > len(zonePath) {
+					zoneName, zonePath, ok = name, base, true
+				}
+			}
+		}
+	}
+	return zoneName, zonePath, ok
+}
+
+const papiZoneAwareSnapshotVersion = 27 // OneFS 9.16+
+
+// papiVersion reports the PAPI version supported by the cluster's client.
+func (c *IsilonClusterConfig) papiVersion() uint8 {
+	if c == nil || c.isiSvc == nil || c.isiSvc.client == nil || c.isiSvc.client.API == nil {
+		return 0
+	}
+	return c.isiSvc.client.API.APIVersion()
+}
+
+// zonePathCacheLoaded reports whether at least one zone path is cached for the cluster.
+func (c *IsilonClusterConfig) zonePathCacheLoaded() bool {
+	return len(c.zonePaths.entries()) > 0
+}
+
+// refreshZonePaths reloads the cluster's access zone base paths. On failure the previous
+// cache is preserved (if present) and the driver keeps running in degraded mode until the next reload.
+func refreshZonePaths(ctx context.Context, config *IsilonClusterConfig) {
+	if config.zonePaths == nil {
+		config.zonePaths = &zonePathCache{}
+	}
+	if config.isiSvc == nil || config.isiSvc.client == nil {
+		return
+	}
+	resp, err := config.isiSvc.client.GetIsiZoneList(ctx)
+	if err != nil || resp == nil {
+		csmlog.WithContext(ctx).WithFields(csmlog.Fields{
+			"event":   "zone_cache_init_failed",
+			"cluster": config.ClusterName,
+			"reason":  "all_zones_unreachable",
+		}).Errorf("failed to load access zone paths: %v", err)
+		return
+	}
+	paths := make(map[string]string, len(resp.Zones))
+	for _, zone := range resp.Zones {
+		if zone != nil && zone.Name != "" && zone.Path != "" {
+			paths[zone.Name] = zone.Path
+		}
+	}
+	config.zonePaths.set(paths)
+	csmlog.WithContext(ctx).WithFields(csmlog.Fields{
+		"event":     "zone_cache_refreshed",
+		"cluster":   config.ClusterName,
+		"zoneCount": len(paths),
+	}).Info("access zone path cache refreshed")
 }
 
 // To display the IsilonClusterConfig of a cluster
-func (s IsilonClusterConfig) String() string {
-	return fmt.Sprintf("ClusterName: %s, Endpoint: %s, EndpointPort: %s, EndpointURL: %s, User: %s, SkipCertificateValidation: %v, IsiPath: %s, IsiVolumePathPermissions: %s, IsDefault: %v, IgnoreUnresolvableHosts: %v, AccessZone: %s, NFSMountFQDN: %s, isiSvc: %v",
-		s.ClusterName, s.Endpoint, s.EndpointPort, s.EndpointURL, s.User, *s.SkipCertificateValidation, s.IsiPath, s.IsiVolumePathPermissions, *s.IsDefault, *s.IgnoreUnresolvableHosts, s.accessZone, s.NFSMountFQDN, s.isiSvc)
+func (c IsilonClusterConfig) String() string {
+	return fmt.Sprintf("ClusterName: %s, Endpoint: %s, EndpointPort: %s, EndpointURL: %s, User: %s, SkipCertificateValidation: %v, IsiPath: %s, IsiVolumePathPermissions: %s, IsDefault: %v, IgnoreUnresolvableHosts: %v, AccessZone: %s, NFSMountFQDN: %s, ZoneAwareQuota: %v, isiSvc: %v",
+		c.ClusterName, c.Endpoint, c.EndpointPort, c.EndpointURL, c.User, *c.SkipCertificateValidation, c.IsiPath, c.IsiVolumePathPermissions, *c.IsDefault, *c.IgnoreUnresolvableHosts, c.AccessZone, c.NFSMountFQDN, c.isZoneAwareQuotaEnabled(), c.isiSvc)
 }
 
 // New returns a new Service.
@@ -1309,7 +1428,11 @@ func (s *service) syncIsilonConfigs(ctx context.Context) error {
 			return err
 		}
 
-		// Update the isiClusters sync.Map
+		// Publish the complete cluster map and default name as one configuration snapshot
+		// for snapshot requests. The sync.Map remains the existing storage used by metrics
+		// and initialization code; request-facing helpers take configMu around this update.
+		s.configMu.Lock()
+		defer s.configMu.Unlock()
 		s.isiClusters.Range(func(key interface{}, _ interface{}) bool {
 			s.isiClusters.Delete(key)
 			return true
@@ -1414,6 +1537,19 @@ func (s *service) getNewIsilonConfigs(ctx context.Context, configBytes []byte) (
 			config.IgnoreUnresolvableHosts = &s.opts.IgnoreUnresolvableHosts
 		}
 
+		// zoneAwareSnapshot is configured only through the secret; an omitted value means false.
+		if config.ZoneAwareSnapshot == nil {
+			zoneAwareSnapshot := false
+			config.ZoneAwareSnapshot = &zoneAwareSnapshot
+		}
+
+		if config.AccessZone == "" {
+			config.AccessZone = s.opts.AccessZone
+			if config.AccessZone == "" {
+				config.AccessZone = constants.DefaultAccessZone
+			}
+		}
+
 		config.EndpointURL = fmt.Sprintf("https://%s:%s", config.Endpoint, config.EndpointPort)
 		// clientCtx, _ := GetLogger(ctx)
 		// Need to verify this part
@@ -1423,6 +1559,15 @@ func (s *service) getNewIsilonConfigs(ctx context.Context, configBytes []byte) (
 				csmlog.WithContext(ctx).Errorf("failed to get isi client for  cluster %s, error: %v", config.ClusterName, err)
 			}
 		}
+		config.zonePaths = &zonePathCache{}
+		if oldCfg := s.getIsilonClusterConfig(config.ClusterName); oldCfg != nil && oldCfg.zonePaths != nil {
+			config.zonePaths.set(oldCfg.zonePaths.entries())
+		}
+		refreshZonePaths(ctx, &config)
+		csmlog.WithContext(ctx).WithFields(csmlog.Fields{
+			"cluster":    config.ClusterName,
+			"accessZone": config.AccessZone,
+		}).Infof("zone_aware_snapshot=%s", map[bool]string{true: "enabled", false: "disabled"}[*config.ZoneAwareSnapshot])
 
 		if config.IsDefault == nil {
 			defaultBoolValue := false
@@ -1459,6 +1604,8 @@ func (s *service) getNewIsilonConfigs(ctx context.Context, configBytes []byte) (
 			"IsiVolumePathPermissions":  config.IsiVolumePathPermissions,
 			"IsDefault":                 *config.IsDefault,
 			"IgnoreUnresolvableHosts":   *config.IgnoreUnresolvableHosts,
+			"AccessZone":                config.AccessZone,
+			"ZoneAwareSnapshot":         *config.ZoneAwareSnapshot,
 		}
 		// TODO: Replace logrus with log
 		csmlog.WithFields(fields).Infof("new config details set for cluster %s", config.ClusterName)
@@ -1472,20 +1619,63 @@ func handler(_, value interface{}) bool {
 	return true
 }
 
-// Returns details of a cluster with name clusterName
+// getDefaultIsiClusterName returns a consistent default-cluster name during reload.
+func (s *service) getDefaultIsiClusterName() string {
+	s.configMu.RLock()
+	defer s.configMu.RUnlock()
+	return s.defaultIsiClusterName
+}
+
+// Returns details of a cluster with name clusterName.
 func (s *service) getIsilonClusterConfig(clusterName string) *IsilonClusterConfig {
+	s.configMu.RLock()
+	defer s.configMu.RUnlock()
+	if s.isiClusters == nil {
+		return nil
+	}
 	if cluster, ok := s.isiClusters.Load(clusterName); ok {
 		return cluster.(*IsilonClusterConfig)
 	}
 	return nil
 }
 
-// Returns details of all isilon clusters
+// getSnapshotClusterConfig returns the cluster set and default config from one
+// reload-consistent configuration version.
+func (s *service) getSnapshotClusterConfig() ([]*IsilonClusterConfig, string, *IsilonClusterConfig) {
+	s.configMu.RLock()
+	defer s.configMu.RUnlock()
+
+	clusters := make([]*IsilonClusterConfig, 0)
+	var defaultConfig *IsilonClusterConfig
+	if s.isiClusters != nil {
+		s.isiClusters.Range(func(key, value interface{}) bool {
+			cfg := value.(*IsilonClusterConfig)
+			clusters = append(clusters, cfg)
+			if key == s.defaultIsiClusterName {
+				defaultConfig = cfg
+			}
+			return true
+		})
+	}
+	sort.Slice(clusters, func(i, j int) bool {
+		return clusters[i].ClusterName < clusters[j].ClusterName
+	})
+	return clusters, s.defaultIsiClusterName, defaultConfig
+}
+
+// Returns details of all isilon clusters.
 func (s *service) getIsilonClusters() []*IsilonClusterConfig {
+	s.configMu.RLock()
+	defer s.configMu.RUnlock()
 	list := make([]*IsilonClusterConfig, 0)
-	s.isiClusters.Range(func(_ interface{}, value interface{}) bool {
-		list = append(list, value.(*IsilonClusterConfig))
-		return true
+	if s.isiClusters != nil {
+		s.isiClusters.Range(func(_ interface{}, value interface{}) bool {
+			list = append(list, value.(*IsilonClusterConfig))
+			return true
+		})
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].ClusterName < list[j].ClusterName
 	})
 	return list
 }
@@ -1619,9 +1809,10 @@ func LogMap(ctx context.Context, mapName string, m map[string]string) {
 // getIsilonConfig returns the cluster config
 func (s *service) getIsilonConfig(ctx context.Context, clusterName *string) (*IsilonClusterConfig, error) {
 	if *clusterName == "" {
-		csmlog.WithContext(ctx).Infof("Request doesn't include cluster name. Use default cluster '%s'", s.defaultIsiClusterName)
-		*clusterName = s.defaultIsiClusterName
-		if s.defaultIsiClusterName == "" {
+		defaultName := s.getDefaultIsiClusterName()
+		csmlog.WithContext(ctx).Infof("Request doesn't include cluster name. Use default cluster '%s'", defaultName)
+		*clusterName = defaultName
+		if defaultName == "" {
 			return nil, fmt.Errorf("no default cluster config available to continue with request")
 		}
 	}
@@ -1838,6 +2029,10 @@ func (s *service) RecordPermissionDenial() {
 // stale node IPs from shared export client lists. It automatically reconnects
 // with exponential backoff when the watch expires or encounters errors.
 func (s *service) watchNodeDeletions(ctx context.Context) {
+	if s.k8sclient == nil {
+		csmlog.WithContext(ctx).Debug("Node deletion watcher disabled: Kubernetes client unavailable")
+		return
+	}
 	csmlog.WithContext(ctx).Info("Starting Node deletion watcher for stale IP cleanup")
 
 	// Exponential backoff parameters

@@ -113,10 +113,49 @@ func (s *service) CreateRemoteVolume(ctx context.Context,
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "failed to sync data %s", err.Error())
 	}
+	// Resolve zone-scoped replication quota (ER FR-6.1): zone-aware quota calls are
+	// used for all three quota operations ONLY when BOTH the source and remote
+	// clusters opt in (zoneAwareQuota=true) AND both run OneFS >= 9.16. If either
+	// cluster opted in but is pre-9.16, fail with FailedPrecondition (no silent
+	// downgrade). If either resolves false, all three calls use non-zone variants.
+	srcQuotaState := replicationQuotaClusterState{
+		aware:  isiConfig.isZoneAwareQuotaEnabled(),
+		apiVer: isiConfig.isiSvc.oneFSAPIVersion(),
+		proxy:  isiConfig.isAuthorizationProxyMode(),
+		name:   isiConfig.ClusterName,
+	}
+	remoteQuotaState := replicationQuotaClusterState{
+		aware:  remoteIsiConfig.isZoneAwareQuotaEnabled(),
+		apiVer: remoteIsiConfig.isiSvc.oneFSAPIVersion(),
+		proxy:  remoteIsiConfig.isAuthorizationProxyMode(),
+		name:   remoteIsiConfig.ClusterName,
+	}
+	replZoneAware, err := resolveReplicationQuotaZone(srcQuotaState, remoteQuotaState)
+	if err != nil {
+		return nil, err
+	}
+	logReplicationQuotaMode(ctx, srcQuotaState, remoteQuotaState, replZoneAware)
+
 	// Get source quota size if assigned and set the same on target
 	var volumeSize int64
-	sourceQuota, err := isiConfig.isiSvc.client.GetQuotaWithPath(ctx, exportPath)
-	if err != nil && !strings.Contains(err.Error(), "not found:") {
+	var sourceQuota isi.Quota
+	if replZoneAware {
+		// ER FR-5.2 / FR-6.1: on the zone-scoped path reject an empty source access
+		// zone before any zone-scoped quota call, consistent with the remote zone
+		// check below; the driver never passes an empty zone to a ...WithZone method.
+		if strings.TrimSpace(accessZone) == "" {
+			return nil, status.Errorf(codes.FailedPrecondition,
+				"zone-scoped quota requires a non-empty access zone on the source cluster '%s'", isiConfig.ClusterName)
+		}
+		sourceQuota, err = isiConfig.isiSvc.client.GetQuotaWithPathAndZone(ctx, exportPath, accessZone)
+	} else {
+		sourceQuota, err = isiConfig.isiSvc.client.GetQuotaWithPath(ctx, exportPath)
+	}
+	// Classify not-found independently of the SDK message format: the v27 zone-aware
+	// lookup returns `quota not found for path ... in zone ...`, which the legacy
+	// `not found:` substring check missed, so a source volume with no quota was
+	// wrongly surfaced as codes.Internal on the zone-aware path (ER FR-6.1).
+	if err != nil && !isQuotaNotFoundErr(err) {
 		return nil, status.Errorf(codes.Internal, "Error while retrieving quota %s", err.Error())
 	}
 	if sourceQuota != nil {
@@ -129,10 +168,21 @@ func (s *service) CreateRemoteVolume(ctx context.Context,
 		remoteAccessZone = accessZone
 	}
 
+	// On the zone-scoped path a missing/empty remote target zone is rejected before
+	// any zone-scoped quota call (ER FR-6.2); the driver never falls back to System.
+	// The message names the remote cluster because remoteAccessZone is "" here.
+	if replZoneAware && strings.TrimSpace(remoteAccessZone) == "" {
+		return nil, status.Errorf(codes.FailedPrecondition,
+			"zone-scoped replication quota requires a non-empty access zone on the remote cluster '%s'", remoteIsiConfig.ClusterName)
+	}
+
 	// Check if export exists
 	remoteExport, err := remoteIsiConfig.isiSvc.GetExportWithPathAndZone(ctx, exportPath, remoteAccessZone)
 	if err != nil {
 		csmlog.WithContext(ctx).Info("Remote export error")
+		if isRemoteAccessZoneNotFoundErr(err) {
+			return nil, classifyQuotaError(err, "remote replication quota", remoteAccessZone)
+		}
 		return nil, status.Error(codes.NotFound, err.Error())
 	}
 
@@ -140,15 +190,30 @@ func (s *service) CreateRemoteVolume(ctx context.Context,
 
 	// If export does not exist we need to create it
 	if remoteExport == nil {
-		// Check if quota already exists
+		// Check if quota already exists (zone-scoped on the remote zone when active)
 		csmlog.WithContext(ctx).Info("Remote export doesn't exist, create it")
 		var quotaID string
-		quota, err := remoteIsiConfig.isiSvc.client.GetQuotaWithPath(ctx, exportPath)
+		var quota isi.Quota
+		if replZoneAware {
+			quota, err = remoteIsiConfig.isiSvc.client.GetQuotaWithPathAndZone(ctx, exportPath, remoteAccessZone)
+		} else {
+			quota, err = remoteIsiConfig.isiSvc.client.GetQuotaWithPath(ctx, exportPath)
+		}
 		csmlog.WithContext(ctx).Infof("Get quota : %v", quota)
 		if err != nil {
-			if strings.Contains(err.Error(), "not found:") {
+			// Recognise both the v1 (`Quota not found:`) and v27 (`quota not found
+			// for path ... in zone ...`) not-found forms so first-time zone-aware
+			// replication creates the remote quota instead of failing Internal (ER
+			// FR-6.1).
+			if isQuotaNotFoundErr(err) {
 				csmlog.WithContext(ctx).Info("Remote quota doesn't exist, create it")
-				quotaID, err = remoteIsiConfig.isiSvc.CreateQuota(ctx, exportPath, volName, "0", "0", "0", volumeSize, s.opts.QuotaEnabled)
+				// Create the remote quota zone-scoped when both clusters opted in,
+				// otherwise with the legacy non-zone (v1) method (ER FR-6.1).
+				remoteCreateMode := quotaModeV1NonZone
+				if replZoneAware {
+					remoteCreateMode = quotaModeV27Zone
+				}
+				quotaID, err = remoteIsiConfig.isiSvc.CreateQuota(ctx, exportPath, volName, "0", "0", "0", volumeSize, s.opts.QuotaEnabled, remoteAccessZone, remoteCreateMode)
 				if err != nil {
 					return nil, status.Errorf(codes.Internal, "can't create remote quota %s", err.Error())
 				}

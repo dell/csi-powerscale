@@ -31,12 +31,15 @@ import (
 	"github.com/dell/csi-powerscale/v2/common/constants"
 	"github.com/dell/gofsutil"
 	isi "github.com/dell/gopowerscale"
+	isiApi "github.com/dell/gopowerscale/api"
 	v1 "github.com/dell/gopowerscale/api/v1"
 	v2 "github.com/dell/gopowerscale/api/v2"
 	isimocks "github.com/dell/gopowerscale/mocks"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -121,7 +124,7 @@ func TestNodeGetVolumeStats(t *testing.T) {
 		EndpointPort:              "8080",
 		MountEndpoint:             "http://mountendpoint",
 		EndpointURL:               "http://endpointurl",
-		accessZone:                "TestAccessZone",
+		AccessZone:                "TestAccessZone",
 		User:                      "testuser",
 		Password:                  "testpassword",
 		SkipCertificateValidation: &testBool,
@@ -569,7 +572,7 @@ func TestEphemeralNodePublish(t *testing.T) {
 		EndpointPort:              "8080",
 		MountEndpoint:             "http://mountendpoint",
 		EndpointURL:               "http://endpointurl",
-		accessZone:                "TestAccessZone",
+		AccessZone:                "TestAccessZone",
 		User:                      "testuser",
 		Password:                  "testpassword",
 		SkipCertificateValidation: &testBool,
@@ -1204,7 +1207,7 @@ func TestNodeUnpublishVolume(t *testing.T) {
 			EndpointPort:              "8080",
 			MountEndpoint:             "http://mountendpoint",
 			EndpointURL:               "http://endpointurl",
-			accessZone:                "TestAccessZone",
+			AccessZone:                "TestAccessZone",
 			User:                      "testuser",
 			Password:                  "testpassword",
 			SkipCertificateValidation: &testBool,
@@ -1783,7 +1786,7 @@ func TestNodeStageVolume_DirectoryBacked_Success(t *testing.T) {
 		ClusterName: "cluster1",
 		Endpoint:    "http://testendpoint",
 		EndpointURL: "http://endpointurl",
-		accessZone:  "System",
+		AccessZone:  "System",
 		User:        "testuser",
 		Password:    "testpassword",
 	}
@@ -1832,7 +1835,7 @@ func TestNodeStageVolume_WithFsGroup(t *testing.T) {
 		ClusterName: "cluster1",
 		Endpoint:    "http://testendpoint",
 		EndpointURL: "http://endpointurl",
-		accessZone:  "System",
+		AccessZone:  "System",
 		User:        "testuser",
 		Password:    "testpassword",
 	}
@@ -1894,7 +1897,7 @@ func TestNodeStageVolume_ExportBackedIgnoresFsGroup(t *testing.T) {
 		ClusterName: "cluster1",
 		Endpoint:    "http://testendpoint",
 		EndpointURL: "http://endpointurl",
-		accessZone:  "System",
+		AccessZone:  "System",
 		User:        "testuser",
 		Password:    "testpassword",
 		isiSvc:      &isiService{},
@@ -1944,7 +1947,7 @@ func TestNodeStageVolume_MissingDirectoryPath(t *testing.T) {
 		ClusterName: "cluster1",
 		Endpoint:    "http://testendpoint",
 		EndpointURL: "http://endpointurl",
-		accessZone:  "System",
+		AccessZone:  "System",
 		User:        "testuser",
 		Password:    "testpassword",
 	}
@@ -1965,43 +1968,166 @@ func TestNodeStageVolume_MissingDirectoryPath(t *testing.T) {
 	assert.Contains(t, err.Error(), "DirectoryPath")
 }
 
-func TestNodeUnstageVolume_Success(t *testing.T) {
-	ctx := context.Background()
-	svc := &service{opts: Opts{}}
-	req := &csi.NodeUnstageVolumeRequest{
-		VolumeId:          "vol-111===100===System===cluster1===directory",
-		StagingTargetPath: "/var/lib/kubelet/plugins/staging/vol-111",
-	}
-	oldUnmountFunc := getUnmountFunc
-	oldGetMountsFunc := getGetMountsFunc
-	oldOsRemoveAllFunc := getOsRemoveAllFunc
-	defer func() {
-		getUnmountFunc = oldUnmountFunc
-		getGetMountsFunc = oldGetMountsFunc
-		getOsRemoveAllFunc = oldOsRemoveAllFunc
-	}()
-	getGetMountsFunc = func() func(ctx context.Context) ([]gofsutil.Info, error) {
-		return func(_ context.Context) ([]gofsutil.Info, error) {
-			return []gofsutil.Info{
-				{Device: req.VolumeId, Path: "/var/lib/kubelet/plugins/staging/vol-111"},
-			}, nil
+// unstageTestService returns a service with cluster1 configured, and routes export lookups to
+// exports, keyed by export ID. A missing ID fails the lookup with err.
+func unstageTestService(t *testing.T, exports map[int]string, err error) *service {
+	isiClusters := new(sync.Map)
+	isiClusters.Store("cluster1", &IsilonClusterConfig{ClusterName: "cluster1", isiSvc: &isiService{}})
+	old := getExportByIDWithZoneFunc
+	t.Cleanup(func() { getExportByIDWithZoneFunc = old })
+	getExportByIDWithZoneFunc = func(_ *IsilonClusterConfig) func(context.Context, int, string) (isi.Export, error) {
+		return func(_ context.Context, exportID int, _ string) (isi.Export, error) {
+			p, ok := exports[exportID]
+			if !ok {
+				return nil, err
+			}
+			return &v2.Export{ID: exportID, Paths: &[]string{p}}, nil
 		}
 	}
-	getOsRemoveAllFunc = func() func(path string) error {
-		return func(_ string) error { return nil }
+	return &service{opts: Opts{}, isiClusters: isiClusters, defaultIsiClusterName: "cluster1"}
+}
+
+func TestNodeUnstageVolume_Success(t *testing.T) {
+	stagingPath := filepath.Join(t.TempDir(), "staging-vol-111")
+	table := newFakeMountTable(gofsutil.Info{Device: "10.0.0.1:/ifs/shared/vol-111", Path: stagingPath, Type: "nfs"})
+	useFakeUnmountTable(t, table)
+	svc := unstageTestService(t, map[int]string{100: "/ifs/shared"}, nil)
+
+	resp, err := svc.NodeUnstageVolume(context.Background(), &csi.NodeUnstageVolumeRequest{
+		VolumeId:          "vol-111=_=_=100=_=_=System=_=_=cluster1=_=_=directory",
+		StagingTargetPath: stagingPath,
+	})
+	assert.NoError(t, err)
+	assert.NotNil(t, resp)
+	assert.Equal(t, []string{stagingPath}, table.unmounted)
+}
+
+func TestNodeUnstageVolume_RemovesEveryLayerBeforeTargetRemoval(t *testing.T) {
+	stagingPath := filepath.Join(t.TempDir(), "staging-vol-unstage")
+	layer := gofsutil.Info{
+		Device: "10.0.0.1:/ifs/data/vol-unstage",
+		Path:   stagingPath,
+		Type:   "nfs",
 	}
-	unmountCalled := false
-	getUnmountFunc = func() func(ctx context.Context, target string) error {
-		return func(_ context.Context, target string) error {
-			unmountCalled = true
-			assert.Equal(t, "/var/lib/kubelet/plugins/staging/vol-111", target)
+	table := newFakeMountTable(layer, layer, layer)
+	useFakeUnmountTable(t, table)
+	removedAtZero := false
+	getOsRemoveFunc = func() func(string) error {
+		return func(target string) error {
+			n, _ := countMountsAt(context.Background(), target)
+			assert.Zero(t, n)
+			removedAtZero = true
 			return nil
 		}
 	}
-	resp, err := svc.NodeUnstageVolume(ctx, req)
+
+	svc := unstageTestService(t, map[int]string{100: "/ifs/data"}, nil)
+	resp, err := svc.NodeUnstageVolume(context.Background(), &csi.NodeUnstageVolumeRequest{
+		VolumeId:          "vol-unstage=_=_=100=_=_=System=_=_=cluster1=_=_=directory",
+		StagingTargetPath: stagingPath,
+	})
 	assert.NoError(t, err)
 	assert.NotNil(t, resp)
-	assert.True(t, unmountCalled)
+	assert.Len(t, table.unmounted, 3)
+	assert.True(t, removedAtZero)
+}
+
+// The reported bug: the staging path of volume k8s-abc must not be unmounted when it holds the export
+// of the sibling volume k8s-abcd, whose device contains "k8s-abc". NodeUnstageVolume must keep the
+// FailedPrecondition code of the conflict instead of turning it into Internal.
+func TestNodeUnstageVolume_SiblingExportIsPreserved(t *testing.T) {
+	stagingPath := filepath.Join(t.TempDir(), "staging-k8s-abc")
+	table := newFakeMountTable(gofsutil.Info{Device: "10.0.0.1:/ifs/data/csi/k8s-abcd", Path: stagingPath, Type: "nfs"})
+	useFakeUnmountTable(t, table)
+	svc := unstageTestService(t, map[int]string{7: "/ifs/data/csi/k8s-abc"}, nil)
+
+	_, err := svc.NodeUnstageVolume(context.Background(), &csi.NodeUnstageVolumeRequest{
+		VolumeId:          "k8s-abc=_=_=7=_=_=System=_=_=cluster1",
+		StagingTargetPath: stagingPath,
+	})
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+	assert.Contains(t, err.Error(), "failed to unmount staging path")
+	assert.Empty(t, table.unmounted)
+	assert.Len(t, table.entries, 1)
+}
+
+// A mount below the staging path must give FailedPrecondition, not Internal.
+func TestNodeUnstageVolume_MountBelowStagingIsFailedPrecondition(t *testing.T) {
+	stagingPath := filepath.Join(t.TempDir(), "staging-vol-1")
+	table := newFakeMountTable(gofsutil.Info{Device: "10.0.0.1:/ifs/data/vol-1", Path: stagingPath, Type: "nfs"})
+	table.hiddenPaths = []string{stagingPath + "/tmpfs-layer"}
+	useFakeUnmountTable(t, table)
+	svc := unstageTestService(t, map[int]string{7: "/ifs/data/vol-1"}, nil)
+
+	_, err := svc.NodeUnstageVolume(context.Background(), &csi.NodeUnstageVolumeRequest{
+		VolumeId:          "vol-1=_=_=7=_=_=System=_=_=cluster1",
+		StagingTargetPath: stagingPath,
+	})
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+	assert.Empty(t, table.unmounted)
+}
+
+// An unmounted staging path is cleaned without the array, so unstage succeeds while it is unreachable.
+func TestNodeUnstageVolume_UnmountedStagingDoesNotNeedArray(t *testing.T) {
+	useFakeUnmountTable(t, newFakeMountTable())
+	svc := unstageTestService(t, nil, errors.New("array unreachable"))
+
+	resp, err := svc.NodeUnstageVolume(context.Background(), &csi.NodeUnstageVolumeRequest{
+		VolumeId:          "vol-1=_=_=7=_=_=System=_=_=cluster1",
+		StagingTargetPath: filepath.Join(t.TempDir(), "staging"),
+	})
+	assert.NoError(t, err)
+	assert.NotNil(t, resp)
+}
+
+func TestNodeUnstageVolume_ExportLookupFailureUnmountsNothing(t *testing.T) {
+	stagingPath := filepath.Join(t.TempDir(), "staging")
+	table := newFakeMountTable(gofsutil.Info{Device: "10.0.0.1:/ifs/data/vol-1", Path: stagingPath, Type: "nfs"})
+	useFakeUnmountTable(t, table)
+	svc := unstageTestService(t, nil, errors.New("array unreachable"))
+
+	_, err := svc.NodeUnstageVolume(context.Background(), &csi.NodeUnstageVolumeRequest{
+		VolumeId:          "vol-1=_=_=7=_=_=System=_=_=cluster1",
+		StagingTargetPath: stagingPath,
+	})
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+	assert.Empty(t, table.unmounted)
+}
+
+func TestVolumeExportPaths(t *testing.T) {
+	ctx := context.Background()
+	isiConfig := &IsilonClusterConfig{ClusterName: "cluster1", IsiPath: "/ifs/data/csi", isiSvc: &isiService{}}
+	tests := []struct {
+		name     string
+		volumeID string
+		exports  map[int]string
+		err      error
+		want     []string
+		wantCode codes.Code
+	}{
+		{name: "export-backed", volumeID: "k8s-abc=_=_=7=_=_=System=_=_=cluster1", exports: map[int]string{7: "/ifs/data/csi/k8s-abc/"}, want: []string{"/ifs/data/csi/k8s-abc"}},
+		{name: "directory-backed", volumeID: "pvc-1=_=_=9=_=_=zone1=_=_=cluster1=_=_=directory", exports: map[int]string{9: "/ifs/shared"}, want: []string{"/ifs/shared/pvc-1"}},
+		{name: "read-only from snapshot", volumeID: "k8s-ro=_=_=11=_=_=System=_=_=cluster1", exports: map[int]string{11: "/ifs/.snapshot/snap-1/data/csi/k8s-src"}, want: []string{"/ifs/.snapshot/snap-1/data/csi/k8s-src"}},
+		{name: "legacy volume ID without export", volumeID: "k8s-legacy", want: []string{"/ifs/data/csi/k8s-legacy"}},
+		{name: "malformed volume ID", volumeID: "k8s-abc=_=_=notanumber=_=_=System", wantCode: codes.FailedPrecondition},
+		{name: "volume ID with empty export", volumeID: "k8s-abc=_=_=0=_=_=", wantCode: codes.FailedPrecondition},
+		{name: "export lookup fails", volumeID: "k8s-abc=_=_=7=_=_=System", err: errors.New("connection refused"), wantCode: codes.Unavailable},
+		{name: "export no longer exists", volumeID: "k8s-abc=_=_=7=_=_=System", err: &isiApi.JSONError{StatusCode: 404}, wantCode: codes.FailedPrecondition},
+		{name: "export without path", volumeID: "k8s-abc=_=_=7=_=_=System", exports: map[int]string{7: ""}, wantCode: codes.FailedPrecondition},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := unstageTestService(t, tt.exports, tt.err)
+			got, err := svc.volumeExportPaths(ctx, isiConfig, tt.volumeID)
+			if tt.wantCode != codes.OK {
+				assert.Equal(t, tt.wantCode, status.Code(err))
+				assert.Contains(t, err.Error(), "nothing was unmounted")
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }
 
 func TestNodeUnstageVolume_MissingVolumeId(t *testing.T) {
@@ -2021,7 +2147,7 @@ func TestNodePublishVolume_BindMount(t *testing.T) {
 		ClusterName: "cluster1",
 		Endpoint:    "http://testendpoint",
 		EndpointURL: "http://endpointurl",
-		accessZone:  "System",
+		AccessZone:  "System",
 		User:        "testuser",
 		Password:    "testpassword",
 		isiSvc:      &isiService{},
@@ -2046,6 +2172,7 @@ func TestNodePublishVolume_BindMount(t *testing.T) {
 			"SharedExportPath": "/ifs/k8s/shared",
 			"DirectoryPath":    "vol-333",
 			"ClusterName":      "cluster1",
+			"AzServiceIP":      "host",
 		},
 	}
 	oldGetVolByNameFunc := getVolByNameFunc
@@ -2053,17 +2180,16 @@ func TestNodePublishVolume_BindMount(t *testing.T) {
 	getVolByNameFunc = func(_ *service, _ context.Context, _, _ string, _ *IsilonClusterConfig) (isi.Volume, error) {
 		return nil, nil
 	}
-	oldMountFunc := getMountFunc
-	defer func() { getMountFunc = oldMountFunc }()
+	table := newFakeMountTable(gofsutil.Info{Device: "host:/ifs/k8s/shared/vol-333", Path: stagingPath, Type: "nfs"})
+	oldBindMountFunc, oldGetMountsFunc := bindMountFunc, getGetMountsFunc
+	defer func() { bindMountFunc, getGetMountsFunc = oldBindMountFunc, oldGetMountsFunc }()
+	getGetMountsFunc = func() func(ctx context.Context) ([]gofsutil.Info, error) { return table.list }
 	bindMountCalled := false
-	getMountFunc = func() func(ctx context.Context, source, target, fsType string, opts ...string) error {
-		return func(_ context.Context, source, target, _ string, opts ...string) error {
-			bindMountCalled = true
-			assert.Equal(t, stagingPath, source)
-			assert.Equal(t, targetPath, target)
-			assert.Contains(t, opts, "bind")
-			return nil
-		}
+	bindMountFunc = func(ctx context.Context, source, target string, flags []string, ro bool) error {
+		bindMountCalled = true
+		assert.Equal(t, stagingPath, source)
+		assert.Equal(t, targetPath, target)
+		return table.bind(ctx, source, target, flags, ro)
 	}
 	resp, err := svc.NodePublishVolume(ctx, req)
 	assert.NoError(t, err)
@@ -2080,7 +2206,7 @@ func TestNodeStageVolume_ExportBacked_Success(t *testing.T) {
 		ClusterName: "cluster1",
 		Endpoint:    "http://testendpoint",
 		EndpointURL: "http://endpointurl",
-		accessZone:  "System",
+		AccessZone:  "System",
 		User:        "testuser",
 		Password:    "testpassword",
 		isiSvc:      &isiService{},
@@ -2188,7 +2314,7 @@ func TestNodeStageVolume_ExportBacked_MissingPath(t *testing.T) {
 		ClusterName: "cluster1",
 		Endpoint:    "http://testendpoint",
 		EndpointURL: "http://endpointurl",
-		accessZone:  "System",
+		AccessZone:  "System",
 		User:        "testuser",
 		Password:    "testpassword",
 		isiSvc:      &isiService{},
@@ -2217,7 +2343,7 @@ func TestNodeStageVolume_InvalidFsGroup(t *testing.T) {
 		ClusterName: "cluster1",
 		Endpoint:    "http://testendpoint",
 		EndpointURL: "http://endpointurl",
-		accessZone:  "System",
+		AccessZone:  "System",
 		User:        "testuser",
 		Password:    "testpassword",
 		isiSvc:      &isiService{},
@@ -2270,7 +2396,7 @@ func TestNodeStageVolume_OwnershipFailure(t *testing.T) {
 		ClusterName: "cluster1",
 		Endpoint:    "http://testendpoint",
 		EndpointURL: "http://endpointurl",
-		accessZone:  "System",
+		AccessZone:  "System",
 		User:        "testuser",
 		Password:    "testpassword",
 		isiSvc:      &isiService{},
@@ -2374,7 +2500,7 @@ func TestNodePublishVolume_DirectoryBacked_MissingSharedExportPath(t *testing.T)
 		ClusterName: "cluster1",
 		Endpoint:    "http://testendpoint",
 		EndpointURL: "http://endpointurl",
-		accessZone:  "System",
+		AccessZone:  "System",
 		User:        "testuser",
 		Password:    "testpassword",
 		isiSvc:      &isiService{},
@@ -2409,7 +2535,7 @@ func TestNodePublishVolume_DirectoryBacked_MissingDirectoryPath(t *testing.T) {
 		ClusterName: "cluster1",
 		Endpoint:    "http://testendpoint",
 		EndpointURL: "http://endpointurl",
-		accessZone:  "System",
+		AccessZone:  "System",
 		User:        "testuser",
 		Password:    "testpassword",
 		isiSvc:      &isiService{},
@@ -2444,7 +2570,7 @@ func TestNodePublishVolume_ExportBacked_MissingPath(t *testing.T) {
 		ClusterName: "cluster1",
 		Endpoint:    "http://testendpoint",
 		EndpointURL: "http://endpointurl",
-		accessZone:  "System",
+		AccessZone:  "System",
 		User:        "testuser",
 		Password:    "testpassword",
 		isiSvc:      &isiService{},
@@ -2478,7 +2604,7 @@ func TestNodePublishVolume_ExportBacked_MissingName(t *testing.T) {
 		ClusterName: "cluster1",
 		Endpoint:    "http://testendpoint",
 		EndpointURL: "http://endpointurl",
-		accessZone:  "System",
+		AccessZone:  "System",
 		User:        "testuser",
 		Password:    "testpassword",
 		isiSvc:      &isiService{},
@@ -4037,7 +4163,7 @@ func TestNodeStageVolume_MTLS_Success(t *testing.T) {
 		ClusterName: "cluster1",
 		Endpoint:    "http://testendpoint",
 		EndpointURL: "http://endpointurl",
-		accessZone:  "System",
+		AccessZone:  "System",
 		User:        "testuser",
 		Password:    "testpassword",
 		isiSvc:      &isiService{},
@@ -4118,7 +4244,7 @@ func TestNodeStageVolume_MTLS_RejectsIPAddress(t *testing.T) {
 		ClusterName: "cluster1",
 		Endpoint:    "http://testendpoint",
 		EndpointURL: "http://endpointurl",
-		accessZone:  "System",
+		AccessZone:  "System",
 		User:        "testuser",
 		Password:    "testpassword",
 		isiSvc:      &isiService{},
@@ -4182,7 +4308,7 @@ func TestNodeStageVolume_MTLS_DirectoryBacked(t *testing.T) {
 		ClusterName: "cluster1",
 		Endpoint:    "http://testendpoint",
 		EndpointURL: "http://endpointurl",
-		accessZone:  "System",
+		AccessZone:  "System",
 		User:        "testuser",
 		Password:    "testpassword",
 		isiSvc:      &isiService{},
@@ -4265,7 +4391,7 @@ func TestNodeStageVolume_MTLS_TLSCapabilityFailure(t *testing.T) {
 		ClusterName: "cluster1",
 		Endpoint:    "http://testendpoint",
 		EndpointURL: "http://endpointurl",
-		accessZone:  "System",
+		AccessZone:  "System",
 		User:        "testuser",
 		Password:    "testpassword",
 		isiSvc:      &isiService{},
@@ -4326,7 +4452,7 @@ func TestNodeStageVolume_MTLS_TLSHandshakeTimeout(t *testing.T) {
 		ClusterName: "cluster1",
 		Endpoint:    "http://testendpoint",
 		EndpointURL: "http://endpointurl",
-		accessZone:  "System",
+		AccessZone:  "System",
 		User:        "testuser",
 		Password:    "testpassword",
 		isiSvc:      &isiService{},
@@ -4394,7 +4520,7 @@ func TestNodeStageVolume_MTLS_TLSErrorClassification(t *testing.T) {
 		ClusterName: "cluster1",
 		Endpoint:    "http://testendpoint",
 		EndpointURL: "http://endpointurl",
-		accessZone:  "System",
+		AccessZone:  "System",
 		User:        "testuser",
 		Password:    "testpassword",
 		isiSvc:      &isiService{},
@@ -4519,7 +4645,7 @@ func TestNodeStageVolume_DirectoryBacked_MountFailure(t *testing.T) {
 	isiClusters.Store("cluster1", &IsilonClusterConfig{
 		ClusterName: "cluster1",
 		Endpoint:    "http://testendpoint",
-		accessZone:  "System",
+		AccessZone:  "System",
 		isiSvc:      &isiService{},
 	})
 	svc := &service{opts: Opts{}, isiClusters: isiClusters}
@@ -4550,4 +4676,557 @@ func TestNodeStageVolume_DirectoryBacked_MountFailure(t *testing.T) {
 	assert.Error(t, err)
 	assert.Nil(t, resp)
 	assert.Contains(t, err.Error(), "failed to mount volume at staging path")
+}
+
+// CSME-334 staged publish and retry regression tests.
+type stagedPublishCase struct {
+	svc         *service
+	req         *csi.NodePublishVolumeRequest
+	stagingPath string
+	targetPath  string
+}
+
+func newStagedPublishCase(t *testing.T) stagedPublishCase {
+	isiClusters := new(sync.Map)
+	isiClusters.Store("cluster1", &IsilonClusterConfig{
+		ClusterName: "cluster1",
+		Endpoint:    "http://testendpoint",
+		EndpointURL: "http://endpointurl",
+		AccessZone:  "System",
+		isiSvc:      &isiService{},
+	})
+	stagingPath := filepath.Join(t.TempDir(), "globalmount")
+	targetPath := filepath.Join(t.TempDir(), "target")
+	return stagedPublishCase{
+		svc:         &service{opts: Opts{}, isiClusters: isiClusters},
+		stagingPath: stagingPath,
+		targetPath:  targetPath,
+		req: &csi.NodePublishVolumeRequest{
+			VolumeId:          "vol-export=_=_=100=_=_=System=_=_=cluster1",
+			StagingTargetPath: stagingPath,
+			TargetPath:        targetPath,
+			VolumeCapability: &csi.VolumeCapability{
+				AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{MountFlags: []string{"vers=3"}}},
+				AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER},
+			},
+			VolumeContext: map[string]string{
+				"Path":        "/ifs/data/vol-export",
+				"Name":        "vol-export",
+				"AzServiceIP": "10.0.0.1",
+				"AccessZone":  "System",
+				"ClusterName": "cluster1",
+			},
+		},
+	}
+}
+
+// useFakeMountTable wires the mount helpers to a stateful fake mount table and records bind-mount calls.
+func useFakeMountTable(t *testing.T, table *fakeMountTable) *[][2]string {
+	var binds [][2]string
+	oldGetVolByNameFunc, oldBindMountFunc, oldGetMountFunc, oldGetMountsFunc, oldUnmountFunc := getVolByNameFunc, bindMountFunc, getMountFunc, getGetMountsFunc, getUnmountFunc
+	t.Cleanup(func() {
+		getVolByNameFunc, bindMountFunc, getMountFunc, getGetMountsFunc, getUnmountFunc = oldGetVolByNameFunc, oldBindMountFunc, oldGetMountFunc, oldGetMountsFunc, oldUnmountFunc
+	})
+	getVolByNameFunc = func(_ *service, _ context.Context, _, _ string, _ *IsilonClusterConfig) (isi.Volume, error) {
+		return nil, nil
+	}
+	getMountFunc = func() func(ctx context.Context, source, target, fsType string, opts ...string) error {
+		return func(_ context.Context, source, target, fsType string, opts ...string) error {
+			return table.mount(source, target, fsType, opts...)
+		}
+	}
+	getGetMountsFunc = func() func(ctx context.Context) ([]gofsutil.Info, error) { return table.list }
+	oldRawMountCountFunc := getRawMountCountFunc
+	t.Cleanup(func() { getRawMountCountFunc = oldRawMountCountFunc })
+	getRawMountCountFunc = func() func(context.Context, string) (int, error) { return table.rawCount }
+	oldRawSubmountsFunc := getRawSubmountsFunc
+	t.Cleanup(func() { getRawSubmountsFunc = oldRawSubmountsFunc })
+	getRawSubmountsFunc = func() func(context.Context, string) ([]string, error) { return table.rawSubmounts }
+	bindMountFunc = func(ctx context.Context, source, target string, flags []string, ro bool) error {
+		binds = append(binds, [2]string{source, target})
+		return table.bind(ctx, source, target, flags, ro)
+	}
+	getUnmountFunc = func() func(ctx context.Context, target string) error { return table.unmount }
+	return &binds
+}
+
+func nfsStaging(path string) gofsutil.Info {
+	return gofsutil.Info{Device: "10.0.0.1:/ifs/data/vol-export", Path: path, Type: "nfs"}
+}
+
+// The staging directory is not a mount (kubelet skipped NodeStageVolume for a volume mounted by an older
+// driver). The driver must re-stage the export before binding it to the pod target.
+func TestNodePublishVolume_StagingPathNotMounted_RestagesBeforeBinding(t *testing.T) {
+	tc := newStagedPublishCase(t)
+	table := newFakeMountTable(gofsutil.Info{Device: "other:/x", Path: "/some/other/mount", Type: "nfs"})
+	binds := useFakeMountTable(t, table)
+
+	resp, err := tc.svc.NodePublishVolume(context.Background(), tc.req)
+	assert.NoError(t, err)
+	assert.NotNil(t, resp)
+	assert.Equal(t, [][2]string{{tc.stagingPath, tc.targetPath}}, *binds)
+	stagingMounts, stagingErr := countMountsAt(context.Background(), tc.stagingPath)
+	assert.NoError(t, stagingErr)
+	assert.Equal(t, 1, stagingMounts, "the missing staging path must be restored before bind")
+	targetMounts, targetErr := countMountsAt(context.Background(), tc.targetPath)
+	assert.NoError(t, targetErr)
+	assert.Equal(t, 1, targetMounts)
+	assert.Empty(t, table.unmounted)
+}
+
+func TestNodePublishVolume_StagingPathMountTableUnreadable(t *testing.T) {
+	tc := newStagedPublishCase(t)
+	useFakeMountTable(t, newFakeMountTable())
+	getGetMountsFunc = func() func(ctx context.Context) ([]gofsutil.Info, error) {
+		return func(context.Context) ([]gofsutil.Info, error) { return nil, errors.New("cannot read mountinfo") }
+	}
+	resp, err := tc.svc.NodePublishVolume(context.Background(), tc.req)
+	assert.Nil(t, resp)
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "could not reliably determine existing mount status")
+	}
+}
+
+func TestNodePublishVolume_StagedBindMountSucceeds(t *testing.T) {
+	tc := newStagedPublishCase(t)
+	table := newFakeMountTable(nfsStaging(tc.stagingPath))
+	binds := useFakeMountTable(t, table)
+
+	resp, err := tc.svc.NodePublishVolume(context.Background(), tc.req)
+	assert.NoError(t, err)
+	assert.NotNil(t, resp)
+	assert.Equal(t, [][2]string{{tc.stagingPath, tc.targetPath}}, *binds)
+}
+
+// CSME-334: the bind-mount is created but applying options fails. The layer that was created must be
+// removed so kubelet's retries do not stack mounts.
+func TestNodePublishVolume_BindFailure_RollsBack(t *testing.T) {
+	tc := newStagedPublishCase(t)
+	table := newFakeMountTable(nfsStaging(tc.stagingPath))
+	useFakeMountTable(t, table)
+	bindMountFunc = func(_ context.Context, source, target string, _ []string, _ bool) error {
+		_ = table.mount(source, target, "", "bind")
+		return errors.New("remount failed: exit status 32")
+	}
+
+	resp, err := tc.svc.NodePublishVolume(context.Background(), tc.req)
+	assert.Nil(t, resp)
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "failed to bind-mount from staging path")
+	}
+	assert.Equal(t, []string{tc.targetPath}, table.unmounted)
+	n, _ := countMountsAt(context.Background(), tc.targetPath)
+	assert.Zero(t, n, "no layer may be left on the target")
+}
+
+// The request context can already be expired when the bind fails (for example a timeout), and the
+// rollback must still remove the layer that was created.
+func TestNodePublishVolume_BindFailure_RollsBackWithExpiredContext(t *testing.T) {
+	tc := newStagedPublishCase(t)
+	table := newFakeMountTable(nfsStaging(tc.stagingPath))
+	useFakeMountTable(t, table)
+	ctx, cancel := context.WithCancel(context.Background())
+	bindMountFunc = func(_ context.Context, source, target string, _ []string, _ bool) error {
+		_ = table.mount(source, target, "", "bind")
+		cancel()
+		return context.Canceled
+	}
+
+	resp, err := tc.svc.NodePublishVolume(ctx, tc.req)
+	assert.Nil(t, resp)
+	assert.Error(t, err)
+	n, _ := countMountsAt(context.Background(), tc.targetPath)
+	assert.Zero(t, n, "the layer must be removed even though the request context expired")
+}
+
+func TestNodePublishVolume_RetryDoesNotStackMounts(t *testing.T) {
+	tc := newStagedPublishCase(t)
+	table := newFakeMountTable(nfsStaging(tc.stagingPath))
+	binds := useFakeMountTable(t, table)
+
+	for i := 0; i < 3; i++ {
+		resp, err := tc.svc.NodePublishVolume(context.Background(), tc.req)
+		assert.NoError(t, err)
+		assert.NotNil(t, resp)
+	}
+	assert.Len(t, *binds, 1, "only the first publish may bind-mount")
+	n, _ := countMountsAt(context.Background(), tc.targetPath)
+	assert.Equal(t, 1, n)
+}
+
+// Leaked layers of this volume's own export (for example from failed remounts of older drivers) are
+// owned by this volume and are replaced by a single bind mount.
+func TestNodePublishVolume_StackedLayersOfSameExportAreReplaced(t *testing.T) {
+	tc := newStagedPublishCase(t)
+	leaked := gofsutil.Info{Device: "10.0.0.1:/ifs/data/vol-export", Path: tc.targetPath, Type: "nfs", Opts: []string{"rw"}}
+	table := newFakeMountTable(nfsStaging(tc.stagingPath), leaked, leaked, leaked)
+	binds := useFakeMountTable(t, table)
+
+	resp, err := tc.svc.NodePublishVolume(context.Background(), tc.req)
+	assert.NoError(t, err)
+	assert.NotNil(t, resp)
+	assert.NotEmpty(t, table.unmounted, "leaked layers of the same export must be unmounted")
+	assert.Len(t, *binds, 1)
+	n, _ := countMountsAt(context.Background(), tc.targetPath)
+	assert.Equal(t, 1, n)
+}
+
+// A mount that does not belong to this volume must never be unmounted by NodePublishVolume.
+func TestNodePublishVolume_UnrelatedTargetMountIsPreserved(t *testing.T) {
+	for name, foreign := range map[string]gofsutil.Info{
+		"local filesystem": {Device: "/dev/sda4", Type: "xfs", Opts: []string{"rw"}},
+		"another volume":   {Device: "10.0.0.1:/ifs/data/other-vol", Type: "nfs", Opts: []string{"rw"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc := newStagedPublishCase(t)
+			foreign.Path = tc.targetPath
+			owned := gofsutil.Info{Device: "10.0.0.1:/ifs/data/vol-export", Path: tc.targetPath, Type: "nfs", Opts: []string{"rw"}}
+			table := newFakeMountTable(nfsStaging(tc.stagingPath), owned, foreign)
+			binds := useFakeMountTable(t, table)
+
+			resp, err := tc.svc.NodePublishVolume(context.Background(), tc.req)
+			assert.Nil(t, resp)
+			if assert.Error(t, err) {
+				assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+			}
+			assert.Empty(t, table.unmounted, "no mount may be removed when the target holds a foreign mount")
+			assert.Empty(t, *binds)
+			n, _ := countMountsAt(context.Background(), tc.targetPath)
+			assert.Equal(t, 2, n)
+		})
+	}
+}
+
+// A tmpfs or overlay on the staging path is not listed by gofsutil.GetMounts; it must not be mistaken
+// for a missing staging mount and re-staged over, nor bind-mounted.
+func TestNodePublishVolume_HiddenStagingMountIsRejected(t *testing.T) {
+	for name, visible := range map[string]bool{
+		"hidden only":         false,
+		"visible plus hidden": true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc := newStagedPublishCase(t)
+			entries := []gofsutil.Info{}
+			if visible {
+				entries = append(entries, nfsStaging(tc.stagingPath))
+			}
+			table := newFakeMountTable(entries...)
+			table.hidden = map[string]int{tc.stagingPath: 1}
+			binds := useFakeMountTable(t, table)
+
+			resp, err := tc.svc.NodePublishVolume(context.Background(), tc.req)
+			assert.Nil(t, resp)
+			if assert.Error(t, err) {
+				assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+			}
+			assert.Empty(t, *binds, "a hidden foreign staging mount must never be bind-mounted")
+			assert.Empty(t, table.unmounted, "a hidden foreign staging mount must not be removed")
+		})
+	}
+}
+
+// The staging path must hold this volume's NFS export; anything else must not be used for fsGroup or binding.
+func TestNodePublishVolume_WrongStagingMountIsRejected(t *testing.T) {
+	for name, staging := range map[string]gofsutil.Info{
+		"other export":     {Device: "10.0.0.1:/ifs/data/other-vol", Type: "nfs"},
+		"other array":      {Device: "10.0.0.2:/ifs/data/vol-export", Type: "nfs"},
+		"local filesystem": {Device: "/dev/sdb1", Type: "xfs"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc := newStagedPublishCase(t)
+			staging.Path = tc.stagingPath
+			table := newFakeMountTable(staging)
+			binds := useFakeMountTable(t, table)
+
+			resp, err := tc.svc.NodePublishVolume(context.Background(), tc.req)
+			assert.Nil(t, resp)
+			if assert.Error(t, err) {
+				assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+				assert.Contains(t, err.Error(), "10.0.0.1:/ifs/data/vol-export")
+			}
+			assert.Empty(t, *binds, "a wrong staging mount must never be bind-mounted")
+			assert.Empty(t, table.unmounted, "a wrong staging mount must not be removed")
+			n, _ := countMountsAt(context.Background(), tc.stagingPath)
+			assert.Equal(t, 1, n, "no second staging mount may be stacked on a wrong one")
+		})
+	}
+}
+
+// An existing bind of the right export with different per-mount options must not be reported as published.
+func TestNodePublishVolume_ExistingTargetWithDifferentOptions(t *testing.T) {
+	tests := []struct {
+		name     string
+		opts     []string
+		flags    []string
+		readonly bool
+		wantErr  bool
+	}{
+		{"read-write target, read-only request", []string{"rw", "relatime"}, []string{"vers=3"}, true, true},
+		{"read-only target, read-write request", []string{"ro", "relatime"}, []string{"vers=3"}, false, true},
+		{"missing requested noexec", []string{"rw", "relatime"}, []string{"vers=3", "noexec"}, false, true},
+		{"matching read-only target", []string{"ro", "relatime"}, []string{"vers=3"}, true, false},
+		{"matching noexec target", []string{"rw", "noexec", "relatime"}, []string{"vers=3", "noexec"}, false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tc := newStagedPublishCase(t)
+			tc.req.Readonly = tt.readonly
+			tc.req.VolumeCapability.GetMount().MountFlags = tt.flags
+			existing := gofsutil.Info{Device: "10.0.0.1:/ifs/data/vol-export", Path: tc.targetPath, Type: "nfs", Opts: tt.opts}
+			table := newFakeMountTable(nfsStaging(tc.stagingPath), existing)
+			binds := useFakeMountTable(t, table)
+
+			resp, err := tc.svc.NodePublishVolume(context.Background(), tc.req)
+			if tt.wantErr {
+				assert.Nil(t, resp)
+				if assert.Error(t, err) {
+					assert.Equal(t, codes.AlreadyExists, status.Code(err))
+				}
+			} else {
+				assert.NoError(t, err)
+				assert.NotNil(t, resp)
+			}
+			assert.Empty(t, *binds, "an existing bind must never be stacked on")
+			assert.Empty(t, table.unmounted, "an existing bind must not be removed")
+		})
+	}
+}
+
+// CSME-334 review: a StorageClass with superblock options (for example mountOptions: [sync]) must
+// publish once and keep succeeding on every kubelet retry without stacking another bind mount.
+func TestNodePublishVolume_RetryWithStagingOnlyFlagsIsIdempotent(t *testing.T) {
+	for _, flag := range nonPerMountFlags {
+		t.Run(flag, func(t *testing.T) {
+			tc := newStagedPublishCase(t)
+			tc.req.VolumeCapability.GetMount().MountFlags = []string{"vers=3", flag}
+			table := newFakeMountTable(nfsStaging(tc.stagingPath))
+			binds := useFakeMountTable(t, table)
+
+			for i := 0; i < 3; i++ {
+				resp, err := tc.svc.NodePublishVolume(context.Background(), tc.req)
+				assert.NoError(t, err, "publish %d", i+1)
+				assert.NotNil(t, resp)
+			}
+			assert.Len(t, *binds, 1, "only the first publish may bind-mount")
+			n, _ := countMountsAt(context.Background(), tc.targetPath)
+			assert.Equal(t, 1, n)
+		})
+	}
+}
+
+// Concurrent publishes of the same target must create exactly one bind mount, and concurrent
+// re-staging of the same staging path must create exactly one staging mount.
+func TestNodePublishVolume_ConcurrentPublishDoesNotStack(t *testing.T) {
+	tc := newStagedPublishCase(t)
+	table := newFakeMountTable()
+	useFakeMountTable(t, table)
+	var mu sync.Mutex
+	var binds int
+	bindMountFunc = func(ctx context.Context, source, target string, flags []string, ro bool) error {
+		time.Sleep(20 * time.Millisecond)
+		mu.Lock()
+		binds++
+		mu.Unlock()
+		return table.bind(ctx, source, target, flags, ro)
+	}
+	getMountFunc = func() func(ctx context.Context, source, target, fsType string, opts ...string) error {
+		return func(_ context.Context, source, target, fsType string, opts ...string) error {
+			time.Sleep(20 * time.Millisecond)
+			return table.mount(source, target, fsType, opts...)
+		}
+	}
+
+	const callers = 8
+	var wg sync.WaitGroup
+	errs := make([]error, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, errs[i] = tc.svc.NodePublishVolume(context.Background(), tc.req)
+		}(i)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		assert.NoError(t, err)
+	}
+	assert.Equal(t, 1, binds, "only one caller may bind-mount the target")
+	n, _ := countMountsAt(context.Background(), tc.targetPath)
+	assert.Equal(t, 1, n)
+	s, _ := countMountsAt(context.Background(), tc.stagingPath)
+	assert.Equal(t, 1, s, "only one caller may re-stage the export")
+}
+
+// When the rollback after a failed bind also fails, the caller must see both failures.
+func TestNodePublishVolume_BindFailure_CleanupFailureIsReported(t *testing.T) {
+	tc := newStagedPublishCase(t)
+	table := newFakeMountTable(nfsStaging(tc.stagingPath))
+	useFakeMountTable(t, table)
+	bindMountFunc = func(_ context.Context, source, target string, _ []string, _ bool) error {
+		_ = table.mount(source, target, "", "bind")
+		return errors.New("remount failed: exit status 32")
+	}
+	getUnmountFunc = func() func(context.Context, string) error {
+		return func(context.Context, string) error { return errors.New("target is busy") }
+	}
+
+	resp, err := tc.svc.NodePublishVolume(context.Background(), tc.req)
+	assert.Nil(t, resp)
+	if assert.Error(t, err) {
+		assert.Contains(t, err.Error(), "remount failed")
+		assert.Contains(t, err.Error(), "target is busy")
+	}
+}
+
+// A layer left behind by a failed remount whose cleanup also failed must not be accepted as a
+// successful publish on retry when it lacks the requested options.
+func TestNodePublishVolume_ResidualFailedBindIsNotReportedAsPublished(t *testing.T) {
+	tc := newStagedPublishCase(t)
+	tc.req.Readonly = true
+	table := newFakeMountTable(nfsStaging(tc.stagingPath))
+	binds := useFakeMountTable(t, table)
+	bindMountFunc = func(_ context.Context, source, target string, _ []string, _ bool) error {
+		_ = table.mount(source, target, "", "bind")
+		table.mu.Lock()
+		table.entries[len(table.entries)-1].Opts = []string{"rw", "relatime"}
+		table.mu.Unlock()
+		return errors.New("remount,bind,ro failed")
+	}
+	getUnmountFunc = func() func(context.Context, string) error {
+		return func(context.Context, string) error { return errors.New("target is busy") }
+	}
+	_, err := tc.svc.NodePublishVolume(context.Background(), tc.req)
+	assert.Error(t, err)
+
+	bindMountFunc = func(ctx context.Context, source, target string, flags []string, ro bool) error {
+		*binds = append(*binds, [2]string{source, target})
+		return table.bind(ctx, source, target, flags, ro)
+	}
+	resp, err := tc.svc.NodePublishVolume(context.Background(), tc.req)
+	assert.Nil(t, resp, "the read-write residual layer must not satisfy a read-only publish")
+	if assert.Error(t, err) {
+		assert.Equal(t, codes.AlreadyExists, status.Code(err))
+	}
+	assert.Empty(t, *binds, "no layer may be stacked on the residual")
+}
+
+// A publish that cannot obtain the target lock before its deadline must fail with Aborted.
+func TestNodePublishVolume_LockTimeoutReturnsAborted(t *testing.T) {
+	tc := newStagedPublishCase(t)
+	useFakeMountTable(t, newFakeMountTable(nfsStaging(tc.stagingPath)))
+	unlock, err := lockMountPath(context.Background(), tc.stagingPath)
+	assert.NoError(t, err)
+	defer unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	resp, err := tc.svc.NodePublishVolume(ctx, tc.req)
+	assert.Nil(t, resp)
+	if assert.Error(t, err) {
+		assert.Equal(t, codes.Aborted, status.Code(err))
+	}
+}
+
+// A stack of leaked layers must be fully removed on unpublish, otherwise the target stays busy.
+
+// A staging path with a mount below it is not "missing": it must not be re-staged or bound.
+func TestNodePublishVolume_MountBelowStagingIsRejected(t *testing.T) {
+	for name, visible := range map[string]bool{"staging not mounted": false, "staging mounted": true} {
+		t.Run(name, func(t *testing.T) {
+			tc := newStagedPublishCase(t)
+			var entries []gofsutil.Info
+			if visible {
+				entries = append(entries, nfsStaging(tc.stagingPath))
+			}
+			table := newFakeMountTable(entries...)
+			table.hiddenPaths = []string{tc.stagingPath + "/foreign-layer"}
+			binds := useFakeMountTable(t, table)
+
+			_, err := tc.svc.NodePublishVolume(context.Background(), tc.req)
+			assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+			assert.Empty(t, *binds)
+			n, _ := countMountsAt(context.Background(), tc.stagingPath)
+			assert.Equal(t, len(entries), n, "no staging mount may be added")
+		})
+	}
+}
+
+// publishVolume, used by NodeStageVolume and direct NodePublishVolume, must not mount over a visible
+// mount that is not the requested export; it reports it and mounts or unmounts nothing.
+func TestPublishVolume_VisibleForeignMountIsRejected(t *testing.T) {
+	const export = "10.0.0.1:/ifs/data/volume-a"
+	for name, layers := range map[string][]gofsutil.Info{
+		"another NFS export":            {{Device: "10.0.0.1:/ifs/data/volume-b", Type: "nfs"}},
+		"local file system":             {{Device: "/dev/sda4", Type: "xfs"}},
+		"foreign mount over the export": {{Device: export, Type: "nfs", Opts: []string{"rw"}}, {Device: "/dev/sda4", Type: "xfs"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc := newStagedPublishCase(t)
+			for i := range layers {
+				layers[i].Path = tc.stagingPath
+			}
+			table := newFakeMountTable(layers...)
+			useFakeMountTable(t, table)
+
+			err := publishVolume(context.Background(), &csi.NodePublishVolumeRequest{
+				VolumeId: tc.req.VolumeId, TargetPath: tc.stagingPath, VolumeCapability: tc.req.VolumeCapability,
+			}, export)
+			assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+			assert.Len(t, table.entries, len(layers), "nothing may be mounted")
+			assert.Empty(t, table.unmounted, "nothing may be unmounted")
+		})
+	}
+}
+
+// The requested export mounted with a differently cased host or a trailing slash is the same mount: a
+// retry succeeds without stacking a second one.
+func TestPublishVolume_NormalizedSameExportIsIdempotent(t *testing.T) {
+	for name, device := range map[string]string{
+		"trailing slash": "10.0.0.1:/ifs/data/volume-a/",
+		"host case":      "Zone.Example.com:/ifs/data/volume-a",
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc := newStagedPublishCase(t)
+			export := "10.0.0.1:/ifs/data/volume-a"
+			if name == "host case" {
+				export = "zone.example.com:/ifs/data/volume-a"
+			}
+			table := newFakeMountTable(gofsutil.Info{Device: device, Path: tc.stagingPath, Type: "nfs", Opts: []string{"rw"}})
+			useFakeMountTable(t, table)
+
+			err := publishVolume(context.Background(), &csi.NodePublishVolumeRequest{
+				VolumeId: tc.req.VolumeId, TargetPath: tc.stagingPath, VolumeCapability: tc.req.VolumeCapability,
+			}, export)
+			assert.NoError(t, err)
+			assert.Len(t, table.entries, 1, "no second mount may be stacked")
+		})
+	}
+}
+
+func TestNodeStageVolume_VisibleForeignMountIsRejected(t *testing.T) {
+	tc := newStagedPublishCase(t)
+	table := newFakeMountTable(gofsutil.Info{Device: "10.0.0.1:/ifs/data/volume-b", Path: tc.stagingPath, Type: "nfs"})
+	useFakeMountTable(t, table)
+
+	_, err := tc.svc.NodeStageVolume(context.Background(), &csi.NodeStageVolumeRequest{
+		VolumeId:          "vol-export=_=_=100=_=_=System=_=_=cluster1",
+		StagingTargetPath: tc.stagingPath,
+		VolumeCapability:  tc.req.VolumeCapability,
+		VolumeContext:     map[string]string{"Path": "/ifs/data/vol-export", "AccessZone": "System", "ClusterName": "cluster1", AzServiceIPParam: "10.0.0.1"},
+	})
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+	assert.Len(t, table.entries, 1)
+	assert.Empty(t, table.unmounted)
+}
+
+func TestNodePublishVolume_DirectVisibleForeignMountIsRejected(t *testing.T) {
+	tc := newStagedPublishCase(t)
+	tc.req.StagingTargetPath = ""
+	table := newFakeMountTable(gofsutil.Info{Device: "/dev/sda4", Path: tc.targetPath, Type: "xfs"})
+	useFakeMountTable(t, table)
+
+	_, err := tc.svc.NodePublishVolume(context.Background(), tc.req)
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+	assert.Len(t, table.entries, 1)
+	assert.Empty(t, table.unmounted)
 }

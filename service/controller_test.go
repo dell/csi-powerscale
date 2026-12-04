@@ -232,6 +232,40 @@ func TestReadQuotaLimitParams(t *testing.T) {
 	}
 }
 
+func TestIsDirectoryBackedExport(t *testing.T) {
+	tests := []struct {
+		name       string
+		exportPath string
+		volumeName string
+		expected   bool
+	}{
+		{
+			name:       "export-backed volume with custom IsiPath",
+			exportPath: "/ifs/access-zone/custom-path/volume1",
+			volumeName: "volume1",
+			expected:   false,
+		},
+		{
+			name:       "directory-backed volume uses shared export",
+			exportPath: "/ifs/access-zone/custom-path",
+			volumeName: "volume1",
+			expected:   true,
+		},
+		{
+			name:       "export path with trailing slash",
+			exportPath: "/ifs/access-zone/custom-path/volume1/",
+			volumeName: "volume1",
+			expected:   false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, isDirectoryBackedExport(tt.exportPath, tt.volumeName))
+		})
+	}
+}
+
 func TestIsIgnorableWritableSnapshotErrors(t *testing.T) {
 	tests := []struct {
 		name                string
@@ -297,7 +331,7 @@ func TestCreateVolumeFromSnapshot(t *testing.T) {
 	defer func() { copySnapshotFunc = originalCopySnapshotFunc }()
 
 	// Mock implementations
-	getSnapshotFunc = func(_ *IsilonClusterConfig) func(ctx context.Context, snapshotID string) (isi.Snapshot, error) {
+	getSnapshotFunc = func(_ *IsilonClusterConfig, _ string) func(ctx context.Context, snapshotID string) (isi.Snapshot, error) {
 		return func(_ context.Context, snapshotID string) (isi.Snapshot, error) {
 			if snapshotID == "snapshot1234" {
 				return &v1.IsiSnapshot{ID: 1234, Path: "/ifs/data/snapshot1234"}, nil
@@ -365,7 +399,7 @@ func TestCreateVolumeFromSnapshotErrorCodeMapping(t *testing.T) {
 		copySnapshotFunc = originalCopySnapshotFunc
 	}()
 
-	getSnapshotFunc = func(_ *IsilonClusterConfig) func(context.Context, string) (isi.Snapshot, error) {
+	getSnapshotFunc = func(_ *IsilonClusterConfig, _ string) func(context.Context, string) (isi.Snapshot, error) {
 		return func(_ context.Context, _ string) (isi.Snapshot, error) {
 			return &apiv1.IsiSnapshot{
 				ID:   1234,
@@ -428,7 +462,7 @@ func TestCreateVolumeFromWritableSnapshotErrorCodeMapping(t *testing.T) {
 		createWritableSnapshotFunc = originalCreateWritableSnapshotFunc
 	}()
 
-	getSnapshotFunc = func(_ *IsilonClusterConfig) func(context.Context, string) (isi.Snapshot, error) {
+	getSnapshotFunc = func(_ *IsilonClusterConfig, _ string) func(context.Context, string) (isi.Snapshot, error) {
 		return func(_ context.Context, _ string) (isi.Snapshot, error) {
 			return &apiv1.IsiSnapshot{
 				ID:   1234,
@@ -656,6 +690,7 @@ func TestListSnapshots(t *testing.T) {
 	}
 
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5))
 	isiConfig := &IsilonClusterConfig{
 		ClusterName: "system",
 		isiSvc: &isiService{
@@ -667,8 +702,14 @@ func TestListSnapshots(t *testing.T) {
 	getSnapshotArgs := mock.Arguments{mock.Anything, "platform/1/snapshot/snapshots", mock.Anything, mock.Anything, mock.Anything, mock.Anything}
 	getExportArgs := mock.Arguments{mock.Anything, "platform/2/protocols/nfs/exports", mock.Anything, mock.Anything, mock.Anything, mock.Anything}
 
+	// The cluster reports a pre-9.16 PAPI version, so ListSnapshots uses the legacy v1 snapshot API.
+	expectLegacyPAPIVersion := func() {
+		mockClient.On("APIVersion").Return(uint8(3)).Maybe()
+	}
+
 	setupSnapshots := func(snapshots []apiv1.IsiSnapshot) {
 		mockClient.ExpectedCalls = nil
+		expectLegacyPAPIVersion()
 		mockClient.On("Get", getSnapshotArgs...).Return(nil).Run(func(args mock.Arguments) {
 			resp := args.Get(5).(**v1.GetIsiSnapshotsResp)
 			tmpResp := apiv1.GetIsiSnapshotsResp{}
@@ -706,6 +747,7 @@ func TestListSnapshots(t *testing.T) {
 
 	t.Run("Error in GetSnapshot", func(t *testing.T) {
 		mockClient.ExpectedCalls = nil
+		expectLegacyPAPIVersion()
 		mockClient.On("Get", getSnapshotArgs...).Return(fmt.Errorf("powerscale api error")).Once()
 		req := &csi.ListSnapshotsRequest{}
 		resp, err := s.ListSnapshots(context.Background(), req)
@@ -757,7 +799,7 @@ func TestListSnapshots(t *testing.T) {
 
 	t.Run("Valid StartingToken", func(t *testing.T) {
 		setupSnapshots(snapshots)
-		setupExports(1, 2)
+		setupExports(2)
 		req := &csi.ListSnapshotsRequest{StartingToken: "1"}
 		resp, err := s.ListSnapshots(context.Background(), req)
 		assert.NoError(t, err)
@@ -2087,6 +2129,7 @@ func TestCSME244_DeleteSnapshotPassesAccessZoneToUnexport(t *testing.T) {
 	const exportID = 289846
 
 	mockAPIClient := &isimocks.Client{}
+	mockAPIClient.On("APIVersion").Return(uint8(5))
 	isiConfig := &IsilonClusterConfig{
 		isiSvc: &isiService{
 			client: &isi.Client{API: mockAPIClient},
@@ -2233,6 +2276,7 @@ func TestControllerPublishVolume_MaxVolumesPerNode(t *testing.T) {
 		isiClusters:           &sync.Map{},
 	}
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5))
 	isiConfig := &IsilonClusterConfig{
 		ClusterName: "system",
 		isiSvc: &isiService{
@@ -2255,6 +2299,12 @@ func TestControllerPublishVolume_MaxVolumesPerNode(t *testing.T) {
 
 	// Mock the necessary calls
 	isiConfig.isiSvc.client.API.(*isimocks.Client).ExpectedCalls = nil
+	// First call: the up-front export existence check resolves the export successfully.
+	isiConfig.isiSvc.client.API.(*isimocks.Client).On("Get", anyArgs[0:6]...).Return(nil).Run(func(args mock.Arguments) {
+		if resp, ok := args.Get(5).(*v2.ExportList); ok {
+			*resp = v2.ExportList{&v2.Export{ID: 19}}
+		}
+	}).Once()
 	isiConfig.isiSvc.client.API.(*isimocks.Client).On("Get", anyArgs[0:6]...).Return(errors.New("mocked export lookup failure")).Once()
 	isiConfig.isiSvc.client.API.(*isimocks.Client).On("Get", anyArgs[0:6]...).Return(nil).Run(func(args mock.Arguments) {
 		resp := args.Get(5).(**apiv1.GetIsiVolumeAttributesResp)
@@ -2280,6 +2330,12 @@ func TestControllerPublishVolume_MaxVolumesPerNode(t *testing.T) {
 
 	// Error Scenario
 	isiConfig.isiSvc.client.API.(*isimocks.Client).ExpectedCalls = nil
+	// First call: the up-front export existence check resolves the export successfully.
+	isiConfig.isiSvc.client.API.(*isimocks.Client).On("Get", anyArgs[0:6]...).Return(nil).Run(func(args mock.Arguments) {
+		if resp, ok := args.Get(5).(*v2.ExportList); ok {
+			*resp = v2.ExportList{&v2.Export{ID: 19}}
+		}
+	}).Once()
 	isiConfig.isiSvc.client.API.(*isimocks.Client).On("Get", anyArgs[0:6]...).Return(errors.New("mocked export lookup failure")).Once()
 	isiConfig.isiSvc.client.API.(*isimocks.Client).On("Get", anyArgs[0:6]...).Return(nil).Run(func(args mock.Arguments) {
 		resp := args.Get(5).(**apiv1.GetIsiVolumeAttributesResp)
@@ -2445,6 +2501,7 @@ func TestControllerPublishVolume(t *testing.T) {
 	}
 
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5))
 	isiConfig := &IsilonClusterConfig{
 		ClusterName: "system",
 		isiSvc: &isiService{
@@ -2528,11 +2585,14 @@ func TestControllerUnpublishVolume(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			// A handle that cannot be parsed could never have been published, so unpublish
+			// treats it as already detached (idempotent) rather than returning an error that
+			// would leave a permanent VolumeAttachment finalizer.
 			name: "invalid volume ID",
 			req: &csi.ControllerUnpublishVolumeRequest{
 				VolumeId: "invalid-volume-id",
 			},
-			wantErr: true,
+			wantErr: false,
 		},
 		{
 			name: "failed to get PV",
@@ -2595,6 +2655,7 @@ func TestControllerUnpublishVolume(t *testing.T) {
 			}
 
 			mockClient := &isimocks.Client{}
+			mockClient.On("APIVersion").Return(uint8(5))
 			isiConfig := &IsilonClusterConfig{
 				ClusterName: "system",
 				isiSvc: &isiService{
@@ -2630,6 +2691,7 @@ func TestControllerModifyVolume(t *testing.T) {
 	// newService builds a fresh service + mock client for each subtest to avoid cross-test mock state leakage.
 	newService := func(quotaEnabled bool) (*service, *isimocks.Client) {
 		mockClient := &isimocks.Client{}
+		mockClient.On("APIVersion").Return(uint8(5))
 		isiConfig := &IsilonClusterConfig{
 			Endpoint:    "http://testendpoint:8080",
 			ClusterName: "system",
@@ -2730,7 +2792,9 @@ func TestControllerModifyVolume(t *testing.T) {
 		}
 		_, err := s.ControllerModifyVolume(context.Background(), req)
 		assert.Error(t, err)
-		assert.Equal(t, codes.NotFound, status.Code(err))
+		// A malformed/unparseable volume handle is an invalid request (ER FR-9.1,
+		// snapshot-ER malformed-input model), not a missing resource.
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
 	})
 
 	t.Run("cluster config not found", func(t *testing.T) {
@@ -2796,7 +2860,9 @@ func TestControllerModifyVolume(t *testing.T) {
 		}
 		_, err := s.ControllerModifyVolume(context.Background(), req)
 		assert.Error(t, err)
-		assert.Equal(t, codes.NotFound, status.Code(err))
+		// A failed (non-404) export lookup is a PAPI failure, reported as Internal so the
+		// sidecar retries it, not as NotFound (ER FR-9.1, NFR-2).
+		assert.Equal(t, codes.Internal, status.Code(err))
 	})
 
 	t.Run("unsupported mutable parameter", func(t *testing.T) {
@@ -3095,6 +3161,7 @@ func TestCreateVolumeFailedProvisioningRollsBackCreatedVolume(t *testing.T) {
 	}
 
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5))
 	isiConfig := &IsilonClusterConfig{
 		Endpoint:                 "http://testendpoint:8080",
 		ClusterName:              "system",
@@ -3173,6 +3240,7 @@ func TestCreateVolumeRetryIsIdempotentWithoutDuplicateProvisioning(t *testing.T)
 	}
 
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5))
 	isiConfig := &IsilonClusterConfig{
 		Endpoint:                 "http://testendpoint:8080",
 		ClusterName:              "system",
@@ -5597,4 +5665,31 @@ func TestCreateVolume_EmptyAzServiceIPWithPathTraversal(t *testing.T) {
 	_, err := svc.CreateVolume(context.Background(), req)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "path traversal sequences")
+}
+
+// TestDeleteVolumeArtifactsDirectoryBeforeExport protects the retry invariant: the
+// directory must be removed before the export. If directory removal fails, the export
+// remains available for a subsequent DeleteVolume retry.
+func TestDeleteVolumeArtifactsDirectoryBeforeExport(t *testing.T) {
+	var calls []string
+	removeDirectory := func() error {
+		calls = append(calls, "directory")
+		return errors.New("directory removal failed")
+	}
+	removeExport := func() error {
+		calls = append(calls, "export")
+		return nil
+	}
+
+	err := deleteVolumeArtifacts(removeDirectory, removeExport)
+	assert.Error(t, err)
+	assert.Equal(t, []string{"directory"}, calls)
+
+	calls = nil
+	err = deleteVolumeArtifacts(func() error {
+		calls = append(calls, "directory")
+		return nil
+	}, removeExport)
+	assert.NoError(t, err)
+	assert.Equal(t, []string{"directory", "export"}, calls)
 }

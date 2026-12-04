@@ -1,7 +1,7 @@
 # Copyright © 2026 Dell Inc. or its subsidiaries. All Rights Reserved.
 #
 # Dell Technologies, Dell and other trademarks are trademarks of Dell Inc.
-# or its subsidiaries. Other trademarks may be trademarks of their respective 
+# or its subsidiaries. Other trademarks may be trademarks of their respective
 # owners.
 
 include images.mk
@@ -45,9 +45,8 @@ build-binary:
 	CGO_ENABLED=0 GOOS=linux GO111MODULE=on go build -mod=vendor -ldflags $(LDFLAGS) -o csi-isilon
 
 # Windows or Linux; requires no hardware
-unit-test: go-code-tester
-	GITHUB_OUTPUT=/dev/null \
-	./go-code-tester 90 "." "" "true" "" "" "./service/mock|./common/constants|./test/integration|./core|./provider"
+unit-test:
+	@bash -c 'eval "$$(cd ../.. && tools/get-project-ci-params.sh csi-powerscale)"; GITHUB_OUTPUT=/dev/null ../../.github/actions/go-code-tester/entrypoint.sh "$$CODE_COVERAGE_TARGET" "." "$$SKIP_LIST" "true" "$$SKIP_TEST" "$$RUN_TEST" "$$EXCLUDE_DIRECTORIES"'
 
 coverage:
 	cd service; go tool cover -html=c.out -o coverage.html
@@ -58,9 +57,3 @@ integration-test:
 
 gosec:
 	gosec -quiet -log gosec.log -out=gosecresults.csv -fmt=csv ./...
-
-go-code-tester:
-	git clone --depth 1 git@github.com:dell/actions.git temp-repo
-	cp temp-repo/go-code-tester/entrypoint.sh ./go-code-tester
-	chmod +x go-code-tester
-	rm -rf temp-repo

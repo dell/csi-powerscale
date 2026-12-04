@@ -44,6 +44,48 @@ func TestParseNormalizedVolumeID(t *testing.T) {
 	assert.NotNil(t, err)
 }
 
+// TestParseNormalizedVolumeIDInvalidVolumeIDError verifies that every malformed-handle
+// class returns *InvalidVolumeIDError naming the invalid field and a stable reason, and
+// that the error text names the offending token without exposing anything else.
+func TestParseNormalizedVolumeIDInvalidVolumeIDError(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name       string
+		volID      string
+		wantField  string
+		wantReason string
+		wantText   string
+	}{
+		{"too few tokens", "volume1=_=_=43", "volume_id", InvalidVolumeIDReasonTokenCount, "cannot be split into tokens"},
+		{"non-numeric export id", "vol=_=_=BADQUOTAID=_=_=IREN", "export_id", InvalidVolumeIDReasonNonNumericExportID, "invalid export_id 'BADQUOTAID'"},
+		{"empty export id", "vol=_=_==_=_=IREN", "export_id", InvalidVolumeIDReasonEmptyExportID, "invalid export_id ''"},
+		{"blank export id", "vol=_=_=  =_=_=IREN", "export_id", InvalidVolumeIDReasonEmptyExportID, "invalid export_id"},
+		{"negative export id", "vol=_=_=-5=_=_=IREN", "export_id", InvalidVolumeIDReasonNegativeExportID, "invalid export_id '-5'"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, _, err := ParseNormalizedVolumeID(ctx, tc.volID)
+			var invalid *InvalidVolumeIDError
+			if assert.ErrorAs(t, err, &invalid) {
+				assert.Equal(t, tc.volID, invalid.VolumeID)
+				assert.Equal(t, tc.wantField, invalid.Field)
+				assert.Equal(t, tc.wantReason, invalid.Reason)
+				assert.Contains(t, err.Error(), tc.wantText)
+			}
+		})
+	}
+
+	// ParseVolumeIDWithMode propagates the typed error unchanged.
+	_, _, _, _, _, err := ParseVolumeIDWithMode(ctx, "vol=_=_=BADQUOTAID=_=_=IREN")
+	var invalid *InvalidVolumeIDError
+	assert.ErrorAs(t, err, &invalid)
+
+	// A zero export ID is syntactically valid; callers decide whether it is acceptable.
+	_, exportID, _, _, err := ParseNormalizedVolumeID(ctx, "vol=_=_=0=_=_=System")
+	assert.NoError(t, err)
+	assert.Equal(t, 0, exportID)
+}
+
 func TestGetNormalizedVolumeID(t *testing.T) {
 	ctx := context.Background()
 

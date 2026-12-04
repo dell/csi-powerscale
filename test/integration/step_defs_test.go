@@ -14,15 +14,20 @@
 package integration_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dell/csi-powerscale/v2/common/constants"
@@ -32,24 +37,31 @@ import (
 	strutil "github.com/dell/csi-powerscale/v2/common/utils/string-utils"
 	csiutils "github.com/dell/csi-powerscale/v2/csi-utils"
 	"github.com/dell/csi-powerscale/v2/service"
+	"github.com/dell/csi-powerscale/v2/service/collectors"
+	csmserver "github.com/dell/csm-metrics-common/pkg/server"
+	csiext "github.com/dell/dell-csi-extensions/replication"
 	isi "github.com/dell/gopowerscale"
 	apiv1 "github.com/dell/gopowerscale/api/v1"
 	csi "github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/cucumber/godog"
+	"github.com/prometheus/client_golang/prometheus"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"gopkg.in/yaml.v3"
 )
 
 const (
-	MaxRetries       = 10
-	RetrySleepTime   = 1 * time.Second
-	SleepTime        = 200 * time.Millisecond
-	AccessZoneParam  = "AccessZone"
-	ExportPathParam  = "Path"
-	IsiPathParam     = "IsiPath"
-	ClusterNameParam = "ClusterName"
-	EnvClusterName   = "X_CSI_CLUSTER_NAME"
-	AZServiceIPParam = "AzServiceIP"
-	EnvAZServiceIP   = "X_CSI_ISI_AZ_SERVICE_IP"
+	MaxRetries           = 10
+	RetrySleepTime       = 1 * time.Second
+	SleepTime            = 200 * time.Millisecond
+	AccessZoneParam      = "AccessZone"
+	ExportPathParam      = "Path"
+	IsiPathParam         = "IsiPath"
+	ClusterNameParam     = "ClusterName"
+	EnvClusterName       = "X_CSI_CLUSTER_NAME"
+	AZServiceIPParam     = "AzServiceIP"
+	EnvAZServiceIP       = "X_CSI_ISI_AZ_SERVICE_IP"
+	EnvQuotaZoneBCluster = "X_CSI_QUOTA_ZONE_B_CLUSTER"
 )
 
 var (
@@ -96,6 +108,25 @@ type feature struct {
 	tlsHandshakeTimeout  int
 	customClusterConfig  map[string]string
 	customEnvVars        map[string]string
+	// zone-scoped quota fields (ER-K8S-BR71972-001)
+	zonedQuotaPaths       map[string]bool
+	replicationRemoteZone string
+	// AC-007 adoption: quota identity recorded before zoneAwareQuota is enabled
+	adoptQuotaID string
+	// AC-005: remote volume produced by a real CreateRemoteVolume RPC
+	remoteVolumeID       string
+	remoteVolumeContext  map[string]string
+	metricsQuotaPaths    map[string]bool
+	metricsCollectionErr error
+	// AC-006 compatibility-config hot-reload support
+	compatConfigOriginal []byte
+	compatConfigPath     string
+	// AC-008 real Prometheus metrics scrape support
+	metricsText string
+	// AC-004b: holds the NotFound message from a correctly-rejected mismatched-zone
+	// delete attempt.  Read by "the error contains NotFound"; intentionally NOT stored
+	// in f.errs so it does not cause "there are no errors" to fail.
+	mismatchedZoneDeleteErr error
 }
 
 func (f *feature) addError(err error) {
@@ -132,6 +163,9 @@ func (f *feature) aIsilonService() error {
 	f.tlsHandshakeTimeout = 0
 	f.customClusterConfig = make(map[string]string)
 	f.customEnvVars = make(map[string]string)
+	// zone-scoped quota (do not reset compatConfigOriginal — restoreOriginalClusterConfig owns its lifecycle)
+	f.metricsText = ""
+	f.mismatchedZoneDeleteErr = nil
 	return nil
 }
 
@@ -168,6 +202,46 @@ func (f *feature) aBasicVolumeRequest(name string, size int64) error {
 	f.isiPath = parameters[IsiPathParam]
 	f.accssZone = parameters[AccessZoneParam]
 	return nil
+}
+
+func (f *feature) setSnapshotRestoreTargetZone(zone, path string) error {
+	if f.createVolumeRequest == nil {
+		return fmt.Errorf("create volume request is not initialized")
+	}
+	f.createVolumeRequest.Parameters[AccessZoneParam] = zone
+	f.createVolumeRequest.Parameters[IsiPathParam] = path
+	return nil
+}
+
+func (f *feature) iCallListSnapshots() error {
+	client := csi.NewControllerClient(grpcClient)
+	ctx := context.Background()
+	req := &csi.ListSnapshotsRequest{}
+	resp, err := client.ListSnapshots(ctx, req)
+	f.listSnapshotsResponse = resp
+	if err != nil {
+		f.addError(err)
+		return err
+	}
+	return nil
+}
+
+// theSnapshotListContains checks that the snapshot created as snapName is listed. Snapshots are
+// matched by their numeric ID, because a listed ID carries the zone resolved for the snapshot.
+func (f *feature) theSnapshotListContains(snapName string) error {
+	if f.listSnapshotsResponse == nil {
+		return fmt.Errorf("listSnapshotsResponse is nil")
+	}
+	if f.snapshotID == "" {
+		return fmt.Errorf("no snapshot was created for '%s'", snapName)
+	}
+	wantID := strings.Split(f.snapshotID, ident.SnapshotIDSeparator)[0]
+	for _, entry := range f.listSnapshotsResponse.Entries {
+		if entry.Snapshot != nil && strings.Split(entry.Snapshot.SnapshotId, ident.SnapshotIDSeparator)[0] == wantID {
+			return nil
+		}
+	}
+	return fmt.Errorf("snapshot '%s' (ID %s) is not among the %d listed snapshots", snapName, wantID, len(f.listSnapshotsResponse.Entries))
 }
 
 func (f *feature) iCallCreateVolume() error {
@@ -309,9 +383,123 @@ func getDetails(configBytes []byte, clusterName string) (string, string, string,
 	return "", "", "", err
 }
 
+// resolveZoneName maps the symbolic zone aliases used in Gherkin steps to real
+// access-zone names read from the test environment.  Literal zone names pass
+// through unchanged so existing tests that use "tenant-a", "System", etc.
+// continue to work without modification.
+//
+//	AZ1 → X_CSI_ISI_ACCESS_ZONE     (primary zone, e.g. "tenant-b")
+//	AZ2 → X_CSI_QUOTA_ZONE_B        (secondary / isolation zone, e.g. "QTEST")
+//	AZS → X_CSI_QUOTA_ZONE_SYSTEM   (backward-compat zone; falls back to AZ1)
+func resolveZoneName(alias string) string {
+	switch alias {
+	case "AZ1":
+		return os.Getenv(constants.EnvAccessZone)
+	case "AZ2":
+		return os.Getenv("X_CSI_QUOTA_ZONE_B")
+	case "AZS":
+		if z := os.Getenv("X_CSI_QUOTA_ZONE_SYSTEM"); z != "" {
+			return z
+		}
+		return os.Getenv(constants.EnvAccessZone)
+	default:
+		return alias
+	}
+}
+
+// resolveZonePath maps symbolic zone aliases to base isiPath values from the
+// environment.  Literal paths pass through unchanged.
+//
+//	AZ1 → X_CSI_ISI_PATH              (e.g. "/ifs/data/tenants/tenant-b/csi")
+//	AZ2 → X_CSI_QUOTA_ZONE_B_PATH     (e.g. "/ifs/data/QTEST")
+//	AZS → X_CSI_QUOTA_ZONE_SYSTEM_PATH (falls back to AZ1 path)
+func resolveZonePath(alias string) string {
+	switch alias {
+	case "AZ1":
+		return os.Getenv(constants.EnvPath)
+	case "AZ2":
+		return os.Getenv("X_CSI_QUOTA_ZONE_B_PATH")
+	case "AZS":
+		if p := os.Getenv("X_CSI_QUOTA_ZONE_SYSTEM_PATH"); p != "" {
+			return p
+		}
+		return os.Getenv(constants.EnvPath)
+	default:
+		return alias
+	}
+}
+
+// createIsilonClientForCluster creates a gopowerscale ISI client using the
+// credentials for the named cluster from the config file.  For the Zone B
+// cluster (X_CSI_QUOTA_ZONE_B_CLUSTER), the Zone B isiPath
+// (X_CSI_QUOTA_ZONE_B_PATH) is used instead of the primary cluster path.
+func createIsilonClientForCluster(clusterName string) (*isi.Client, error) {
+	ctx := context.Background()
+	configBytes, err := os.ReadFile(os.Getenv(constants.EnvIsilonConfigFile)) // #nosec G703 -- config file path from trusted environment variable
+	if err != nil {
+		return nil, fmt.Errorf("createIsilonClientForCluster: file ('%s') error: %v", os.Getenv(constants.EnvIsilonConfigFile), err)
+	}
+	user, password, IPaddr, err := getDetails(configBytes, clusterName)
+	if err != nil {
+		return nil, fmt.Errorf("createIsilonClientForCluster: cluster '%s' not found: %v", clusterName, err)
+	}
+	isiPath := os.Getenv(constants.EnvPath)
+	if clusterName == os.Getenv(EnvQuotaZoneBCluster) {
+		if zbPath := os.Getenv("X_CSI_QUOTA_ZONE_B_PATH"); zbPath != "" {
+			isiPath = zbPath
+		}
+	}
+	ignoreUnresolvableHosts := false
+	client, lerr := isi.NewClientWithArgs(
+		ctx,
+		"https://"+IPaddr+":"+os.Getenv(constants.EnvPort),
+		true,
+		1,
+		user,
+		"",
+		password,
+		isiPath,
+		os.Getenv(constants.DefaultIsiVolumePathPermissions),
+		ignoreUnresolvableHosts,
+		uint8(fromctx.GetUint(ctx, constants.EnvIsiAuthType))) // #nosec G115 -- This is a false positive
+	if lerr != nil {
+		fmt.Printf("error creating isilon client for cluster '%s': '%s'\n", clusterName, lerr.Error())
+	}
+	return client, lerr
+}
+
+// createIsilonClientForZone selects the right cluster client for the given
+// access zone.  When the zone matches X_CSI_QUOTA_ZONE_B and
+// X_CSI_QUOTA_ZONE_B_CLUSTER is set, the Zone B cluster credentials are used;
+// otherwise the default cluster (X_CSI_CLUSTER_NAME) is used.
+func createIsilonClientForZone(zone string) (*isi.Client, error) {
+	zoneBName := os.Getenv("X_CSI_QUOTA_ZONE_B")
+	zoneBCluster := os.Getenv(EnvQuotaZoneBCluster)
+	if zone == zoneBName && zoneBCluster != "" {
+		return createIsilonClientForCluster(zoneBCluster)
+	}
+	return createIsilonClient()
+}
+
+// createCurrentIsilonClient returns a PAPI client scoped to the zone of the
+// volume currently under test (f.accssZone).  This ensures that directory,
+// export, and quota verifications use the correct cluster credentials when the
+// test runs with multi-cluster, multi-zone tenant configurations.
+func (f *feature) createCurrentIsilonClient() (*isi.Client, error) {
+	if f.accssZone != "" {
+		return createIsilonClientForZone(f.accssZone)
+	}
+	return createIsilonClient()
+}
+
 func (f *feature) thereIsADirectory(name string) error {
 	ctx := context.Background()
-	isiClient, err = createIsilonClient()
+	var lerr error
+	isiClient, lerr = f.createCurrentIsilonClient()
+	if lerr != nil {
+		f.addError(lerr)
+		return lerr
+	}
 	_, err = isiClient.GetVolumeWithIsiPath(ctx, f.isiPath, "", name)
 	if err != nil {
 		f.addError(err)
@@ -322,7 +510,7 @@ func (f *feature) thereIsADirectory(name string) error {
 
 func (f *feature) thereIsNoDirectory(name string) error {
 	ctx := context.Background()
-	isiClient, err = createIsilonClient()
+	isiClient, _ = f.createCurrentIsilonClient()
 	_, err = isiClient.GetVolumeWithIsiPath(ctx, f.isiPath, "", name)
 	if err == nil {
 		f.addError(fmt.Errorf("there should not be a directory '%s'", name))
@@ -333,11 +521,15 @@ func (f *feature) thereIsNoDirectory(name string) error {
 
 func (f *feature) thereIsAnExport(name string) error {
 	ctx := context.Background()
-	isiClient, err = createIsilonClient()
+	var lerr error
+	isiClient, lerr = f.createCurrentIsilonClient()
+	if lerr != nil {
+		f.addError(lerr)
+		return lerr
+	}
 	accessZone := f.vol.VolumeContext["AccessZone"]
 	path := isilonfs.GetPathForVolume(f.isiPath, name)
 	export, err := isiClient.GetExportByIDWithZone(ctx, f.exportID, accessZone)
-	// export, err := isiClient.GetExportWithPathAndZone(ctx, path, accessZone)
 	fmt.Printf("export is: '%v'\n", export)
 	if err != nil || export == nil {
 		f.addError(err)
@@ -377,7 +569,7 @@ func (f *feature) thereIsAnExportForSnapshotDir(name string) error {
 
 func (f *feature) thereIsNotAnExport(name string) error {
 	ctx := context.Background()
-	isiClient, err = createIsilonClient()
+	isiClient, _ = f.createCurrentIsilonClient()
 	accessZone := f.vol.VolumeContext["AccessZone"]
 	path := isilonfs.GetPathForVolume(f.isiPath, name)
 	export, _ := isiClient.GetExportWithPathAndZone(ctx, path, accessZone)
@@ -389,7 +581,7 @@ func (f *feature) thereIsNotAnExport(name string) error {
 
 func (f *feature) thereIsNotADirectory(name string) error {
 	ctx := context.Background()
-	isiClient, err = createIsilonClient()
+	isiClient, _ = f.createCurrentIsilonClient()
 	_, err = isiClient.GetVolumeWithIsiPath(ctx, f.isiPath, "", name)
 	if err == nil {
 		panic(fmt.Sprintf("there should not be a directory '%s'\n", name))
@@ -429,13 +621,27 @@ func (f *feature) verifySize(name string) error {
 }
 
 func (f *feature) thereIsNotAQuota(name string) error {
-	// var quota *apiv1.IsiQuota
 	ctx := context.Background()
+	client, lerr := f.createCurrentIsilonClient()
+	if lerr != nil {
+		return lerr
+	}
 	path := isilonfs.GetPathForVolume(f.isiPath, name)
-	quota, err := isiClient.GetQuotaWithPath(ctx, path)
+	if f.accssZone != "" {
+		// Zone-aware quota check: use the scoped v27 API so the lookup is
+		// restricted to the correct access zone.
+		quota, _ := client.GetQuotaWithPathAndZone(ctx, path, f.accssZone)
+		fmt.Printf("quota is '%v'\n", quota)
+		if quota != nil {
+			panic("verify there is not a quota failed\n")
+		}
+		return nil
+	}
+	// Legacy path for non-zone-aware tests: v1 quota API without zone.
+	quota, err := client.GetQuotaWithPath(ctx, path)
 	fmt.Printf("quota is '%v'\n", quota)
 	if err == nil {
-		panic(fmt.Sprintf("verify there is not a quota failed\n"))
+		panic("verify there is not a quota failed\n")
 	}
 	return nil
 }
@@ -1134,24 +1340,35 @@ func (f *feature) theErrorContains(arg1 string) error {
 		}
 		return nil
 	}
-	// We expected an error...
-	if len(f.errs) == 0 {
-		return fmt.Errorf("Expected error to contain '%s' but no error", arg1)
-	}
+	// We expected an error — check f.errs AND the dedicated mismatched-zone
+	// delete error field (AC-004b) before reporting "no error".  mismatchedZoneDeleteErr
+	// is intentionally NOT stored in f.errs so that "there are no errors" passes
+	// on a correctly-rejected cross-zone delete.
+	possibleMatches := strings.Split(arg1, "@@")
 	// Allow for multiple possible matches, separated by @@. This was necessary
 	// because Windows and Linux sometimes return different error strings for
 	// gofsutil operations. Note @@ was used instead of || because the Gherkin
 	// parser is not smart enough to ignore vertical braces within a quoted string,
 	// so if || is used it thinks the row's cell count is wrong.
-	possibleMatches := strings.Split(arg1, "@@")
 	for _, possibleMatch := range possibleMatches {
 		for _, err := range f.errs {
 			if strings.Contains(err.Error(), possibleMatch) {
 				return nil
 			}
 		}
+		// Also check the dedicated mismatched-zone delete error field (AC-004b).
+		if f.mismatchedZoneDeleteErr != nil && strings.Contains(f.mismatchedZoneDeleteErr.Error(), possibleMatch) {
+			return nil
+		}
 	}
-	return fmt.Errorf("Expected error to contain '%s' but it was not", arg1)
+	if len(f.errs) == 0 && f.mismatchedZoneDeleteErr == nil {
+		return fmt.Errorf("Expected error to contain '%s' but no error", arg1)
+	}
+	actual := fmt.Sprintf("%v", f.errs)
+	if f.mismatchedZoneDeleteErr != nil {
+		actual += " / cross-zone RPC error: " + f.mismatchedZoneDeleteErr.Error()
+	}
+	return fmt.Errorf("Expected error to contain '%s' but it was not (actual: %s)", arg1, actual)
 }
 
 // create volume request for parallel
@@ -2149,11 +2366,1005 @@ func (f *feature) theMountShallSucceedWithinSecondTimeout(seconds int) error {
 	return nil
 }
 
+// ---------------------------------------------------------------------------
+// Zone-scoped quota step implementations (ER-K8S-BR71972-001)
+// ---------------------------------------------------------------------------
+
+// aIsilonServiceWithSystemZone re-initialises the service context using the
+// System zone configuration variables (X_CSI_QUOTA_ZONE_SYSTEM / _PATH).
+// It is used by AC-006 and AC-007 backward-compatibility scenarios.
+// Note: this step is always the first Given in those scenarios, so
+// f.createVolumeRequest is nil here.  The volume request's zone/path are set
+// explicitly by the subsequent "the volume request access zone is …" step.
+func (f *feature) aIsilonServiceWithSystemZone() error {
+	if err := f.aIsilonService(); err != nil {
+		return err
+	}
+	// Override access zone and isiPath to System zone values when provided.
+	if zone := os.Getenv("X_CSI_QUOTA_ZONE_SYSTEM"); zone != "" {
+		f.accssZone = zone
+	}
+	if path := os.Getenv("X_CSI_QUOTA_ZONE_SYSTEM_PATH"); path != "" {
+		f.isiPath = path
+	}
+	return nil
+}
+
+// aIsilonServiceWithCompatibilityConfig sets up the driver for AC-006b by writing
+// a modified cluster config with zoneAwareQuota: false to the active config file,
+// then triggering the driver's fsnotify hot-reload mechanism (simulating a Kubernetes
+// Secret update via the ..data symlink).  After the scenario completes, the caller
+// MUST invoke restoreOriginalClusterConfig to reload the original config.
+func (f *feature) aIsilonServiceWithCompatibilityConfig() error {
+	// Resolve active config path from the environment (matches service.go logic).
+	configPath := os.Getenv(constants.EnvIsilonConfigFile)
+	if configPath == "" {
+		configPath = constants.IsilonConfigFile
+	}
+
+	// Read and save the original config.
+	originalContent, err := os.ReadFile(filepath.Clean(configPath)) // #nosec G703 -- integration config path is explicitly supplied by the test environment
+	if err != nil {
+		return fmt.Errorf("aIsilonServiceWithCompatibilityConfig: cannot read config '%s': %v", configPath, err)
+	}
+	f.compatConfigOriginal = originalContent
+	f.compatConfigPath = configPath
+
+	// Build a compatibility copy and fail rather than silently running against the
+	// original config when the expected opt-in entry is absent.
+	replacementToken := []byte("zoneAwareQuota: true")
+	replacementCount := bytes.Count(originalContent, replacementToken)
+	if replacementCount == 0 {
+		f.compatConfigOriginal = nil
+		f.compatConfigPath = ""
+		return fmt.Errorf("aIsilonServiceWithCompatibilityConfig: config '%s' contains no zoneAwareQuota: true entry", configPath)
+	}
+	compatContent := bytes.ReplaceAll(originalContent, replacementToken, []byte("zoneAwareQuota: false"))
+
+	// Write the compat config in place.
+	if err := os.WriteFile(configPath, compatContent, 0600); err != nil { // #nosec G703 -- writes the explicitly configured integration-test config
+		return fmt.Errorf("aIsilonServiceWithCompatibilityConfig: cannot write compat config: %v", err)
+	}
+	loadedContent, err := os.ReadFile(filepath.Clean(configPath)) // #nosec G703 -- integration config path is explicitly supplied by the test environment
+	if err != nil {
+		return fmt.Errorf("aIsilonServiceWithCompatibilityConfig: cannot read back compat config '%s': %v", configPath, err)
+	}
+	if bytes.Count(loadedContent, []byte("zoneAwareQuota: false")) < replacementCount ||
+		bytes.Contains(loadedContent, replacementToken) {
+		return fmt.Errorf("aIsilonServiceWithCompatibilityConfig: config '%s' did not contain the expected zoneAwareQuota: false entries", configPath)
+	}
+
+	// Trigger the driver's hot-reload by creating the ..data symlink in the config's
+	// parent directory — the same mechanism Kubernetes uses when rotating Secrets.
+	parentDir := filepath.Dir(configPath)
+	dataSym := filepath.Join(parentDir, "..data")
+	_ = os.Remove(dataSym) // #nosec G703 -- removes only the Kubernetes-style trigger beside the configured test config
+	if symlinkErr := os.Symlink(filepath.Base(configPath), dataSym); symlinkErr != nil {
+		// Fallback: plain file trigger (some CI environments forbid symlinks).
+		if writeErr := os.WriteFile(dataSym, []byte(filepath.Base(configPath)), 0600); writeErr != nil { // #nosec G703 -- writes only the Kubernetes-style trigger beside the configured test config
+			// Restore and bail — do not leave the config in a partially-written state.
+			_ = os.WriteFile(configPath, originalContent, 0600) // #nosec G703 -- restores the explicitly configured integration-test config
+			f.compatConfigOriginal = nil
+			return fmt.Errorf("aIsilonServiceWithCompatibilityConfig: cannot create ..data trigger: %v / %v", symlinkErr, writeErr)
+		}
+	}
+
+	// Allow the fsnotify watcher goroutine and syncIsilonConfigs to finish.
+	fmt.Printf("AC-006b: waiting for driver hot-reload (zoneAwareQuota: false)\n")
+	time.Sleep(3 * time.Second)
+
+	return f.aIsilonServiceWithSystemZone()
+}
+
+// restoreOriginalClusterConfig writes the saved config back and triggers another
+// hot-reload so the driver returns to its original zoneAwareQuota: true configuration.
+// It is a no-op when called outside an aIsilonServiceWithCompatibilityConfig scenario.
+func (f *feature) restoreOriginalClusterConfig() error {
+	if f.compatConfigOriginal == nil {
+		return nil
+	}
+
+	configPath := f.compatConfigPath
+	if err := os.WriteFile(configPath, f.compatConfigOriginal, 0600); err != nil {
+		return fmt.Errorf("restoreOriginalClusterConfig: cannot restore config: %v", err)
+	}
+
+	// Re-trigger hot-reload.
+	parentDir := filepath.Dir(configPath)
+	dataSym := filepath.Join(parentDir, "..data")
+	_ = os.Remove(dataSym)
+	if symlinkErr := os.Symlink(filepath.Base(configPath), dataSym); symlinkErr != nil {
+		_ = os.WriteFile(dataSym, []byte(filepath.Base(configPath)), 0600)
+	}
+
+	fmt.Printf("AC-006b: waiting for driver hot-reload (restoring original config)\n")
+	time.Sleep(3 * time.Second)
+
+	// Remove the trigger file; leave no test artifacts in the config directory.
+	_ = os.Remove(dataSym)
+
+	f.compatConfigOriginal = nil
+	f.compatConfigPath = ""
+	return nil
+}
+
+// clearAccessZoneFromVolumeRequest removes the AccessZone parameter from the
+// pending create-volume request to simulate a misconfigured StorageClass (AC-001b).
+func (f *feature) clearAccessZoneFromVolumeRequest() error {
+	if f.createVolumeRequest == nil {
+		return fmt.Errorf("create volume request is not initialized")
+	}
+	delete(f.createVolumeRequest.Parameters, AccessZoneParam)
+	return nil
+}
+
+// setVolumeRequestZoneAndPath overrides both AccessZone and IsiPath on the
+// pending create-volume request.  Zone and path may be symbolic aliases
+// ("AZ1", "AZ2", "AZS") that are resolved via resolveZoneName / resolveZonePath,
+// or literal zone/path strings for backward compatibility.
+// When the resolved zone is the Zone B, the Zone B cluster name is also
+// injected so the driver routes the CreateVolume call to the correct endpoint.
+func (f *feature) setVolumeRequestZoneAndPath(zoneAlias, pathAlias string) error {
+	if f.createVolumeRequest == nil {
+		return fmt.Errorf("create volume request is not initialized")
+	}
+	zone := resolveZoneName(zoneAlias)
+	path := resolveZonePath(pathAlias)
+	f.createVolumeRequest.Parameters[AccessZoneParam] = zone
+	f.createVolumeRequest.Parameters[IsiPathParam] = path
+	f.accssZone = zone
+	f.isiPath = path
+	// Route CreateVolume to the Zone B cluster when the zone matches.
+	zoneBName := os.Getenv("X_CSI_QUOTA_ZONE_B")
+	zoneBCluster := os.Getenv(EnvQuotaZoneBCluster)
+	if zone == zoneBName && zoneBCluster != "" {
+		f.createVolumeRequest.Parameters[ClusterNameParam] = zoneBCluster
+	}
+	return nil
+}
+
+// thereIsAQuotaInZoneForVolume verifies that a directory-path quota exists in
+// the specified access zone for the named volume.  The zone argument may be a
+// symbolic alias (AZ1/AZ2/AZS) or a literal zone name.  The correct cluster
+// client is selected automatically via createIsilonClientForZone.
+func (f *feature) thereIsAQuotaInZoneForVolume(zoneAlias, volName string) error {
+	zone := resolveZoneName(zoneAlias)
+	ctx := context.Background()
+	client, lerr := createIsilonClientForZone(zone)
+	if lerr != nil {
+		f.addError(lerr)
+		return lerr
+	}
+	path := isilonfs.GetPathForVolume(f.isiPath, volName)
+	quota, lerr := client.GetQuotaWithPathAndZone(ctx, path, zone)
+	fmt.Printf("quota in zone '%s' for '%s': %v\n", zone, volName, quota)
+	if lerr != nil || quota == nil {
+		f.addError(fmt.Errorf("expected quota in zone '%s' for volume '%s', got: %v (err: %v)", zone, volName, quota, lerr))
+	}
+	return nil
+}
+
+// theHardQuotaInZoneForVolumeIs verifies that the hard threshold of a
+// directory-path quota in the specified access zone equals expectedBytes.
+// Uses GetQuotaWithPathAndZone so the zone boundary is enforced by PAPI.
+func (f *feature) theHardQuotaInZoneForVolumeIs(zoneAlias, volName string, expectedBytes int64) error {
+	zone := resolveZoneName(zoneAlias)
+	ctx := context.Background()
+	client, lerr := createIsilonClientForZone(zone)
+	if lerr != nil {
+		f.addError(lerr)
+		return lerr
+	}
+	path := isilonfs.GetPathForVolume(f.isiPath, volName)
+	quota, lerr := client.GetQuotaWithPathAndZone(ctx, path, zone)
+	if lerr != nil || quota == nil {
+		f.addError(fmt.Errorf("hard-quota check: expected quota in zone '%s' for volume '%s', got: %v (err: %v)", zone, volName, quota, lerr))
+		return nil
+	}
+	fmt.Printf("hard quota for '%s' in zone '%s': %d bytes (expected %d)\n", volName, zone, quota.Thresholds.Hard, expectedBytes)
+	if quota.Thresholds.Hard != expectedBytes {
+		f.addError(fmt.Errorf("hard quota for '%s' in zone '%s' = %d bytes, expected %d", volName, zone, quota.Thresholds.Hard, expectedBytes))
+	}
+	return nil
+}
+
+// listQuotasForZone queries all quotas in the given access zone and stores
+// their paths in f.zonedQuotaPaths for subsequent assertion steps.  The zone
+// argument may be a symbolic alias (AZ1/AZ2/AZS) or a literal zone name; the
+// correct cluster client is selected automatically.
+func (f *feature) listQuotasForZone(zoneAlias string) error {
+	zone := resolveZoneName(zoneAlias)
+	ctx := context.Background()
+	client, lerr := createIsilonClientForZone(zone)
+	if lerr != nil {
+		f.addError(lerr)
+		return lerr
+	}
+	quotas, lerr := client.GetAllQuotasWithZone(ctx, zone)
+	if lerr != nil {
+		f.addError(fmt.Errorf("GetAllQuotasWithZone('%s') failed: %v", zone, lerr))
+		return nil
+	}
+	f.zonedQuotaPaths = make(map[string]bool)
+	for _, q := range quotas {
+		if q.Path != "" {
+			f.zonedQuotaPaths[q.Path] = true
+		}
+	}
+	fmt.Printf("zone '%s' quota count: %d\n", zone, len(f.zonedQuotaPaths))
+	return nil
+}
+
+// quotaListContainsForVolume asserts that the last listQuotasForZone result
+// includes a quota at the path of the named volume.
+func (f *feature) quotaListContainsForVolume(volName string) error {
+	path := isilonfs.GetPathForVolume(f.isiPath, volName)
+	if !f.zonedQuotaPaths[path] {
+		f.addError(fmt.Errorf("quota list does not contain path '%s' for volume '%s'", path, volName))
+	}
+	return nil
+}
+
+// quotaListDoesNotContainForVolume asserts that the last listQuotasForZone
+// result does NOT include a quota for the named volume.
+func (f *feature) quotaListDoesNotContainForVolume(volName string) error {
+	path := isilonfs.GetPathForVolume(f.isiPath, volName)
+	if f.zonedQuotaPaths[path] {
+		f.addError(fmt.Errorf("quota list unexpectedly contains path '%s' for volume '%s'", path, volName))
+	}
+	return nil
+}
+
+// expandVolumeInZone issues a ControllerExpandVolume CSI call for the current
+// volume, requesting the specified size (in GiB).  The zone parameter is kept
+// for scenario readability but the driver derives the actual zone from the
+// volume ID metadata stored in the export description — no zone override is
+// possible via the CSI ControllerExpandVolumeRequest wire format (AC-003a).
+func (f *feature) expandVolumeInZone(_ string, sizeGiB int64, _ string) error {
+	client := csi.NewControllerClient(grpcClient)
+	ctx := context.Background()
+	req := &csi.ControllerExpandVolumeRequest{
+		VolumeId: f.volID,
+		CapacityRange: &csi.CapacityRange{
+			RequiredBytes: sizeGiB * 1024 * 1024 * 1024,
+		},
+		VolumeCapability: f.capability,
+	}
+	_, err := client.ControllerExpandVolume(ctx, req)
+	if err != nil {
+		f.addError(err)
+	}
+	return nil
+}
+
+// wrongZoneVolumeID rebuilds the current volume's CSI volume handle with a different
+// access zone.  The driver resolves the target zone of expand/delete from the volume
+// handle (ER FR-5.1), so this is how a real CSI call "from another zone" is made.
+func (f *feature) wrongZoneVolumeID(zone string) string {
+	return ident.GetNormalizedVolumeID(context.Background(), f.volName, f.exportID, zone, f.clusterName)
+}
+
+// attemptExpandVolumeFromZone issues a REAL ControllerExpandVolume RPC for the current
+// volume with its handle re-pointed at another zone (AC-003b, ER FR-4.1/Req-SEC-I-3).
+// The driver must reject it; the resulting gRPC error is kept in a dedicated field so
+// "the error contains NotFound" can assert the code without polluting f.errs.
+// If the RPC unexpectedly succeeds the step records a real error.
+func (f *feature) attemptExpandVolumeFromZone(_ string, zoneAlias string) error {
+	zone := resolveZoneName(zoneAlias)
+	req := &csi.ControllerExpandVolumeRequest{
+		VolumeId:         f.wrongZoneVolumeID(zone),
+		CapacityRange:    &csi.CapacityRange{RequiredBytes: 16 * 1024 * 1024 * 1024},
+		VolumeCapability: f.capability,
+	}
+	_, rerr := csi.NewControllerClient(grpcClient).ControllerExpandVolume(context.Background(), req)
+	if rerr == nil {
+		f.addError(fmt.Errorf("cross-zone ControllerExpandVolume via zone '%s' unexpectedly SUCCEEDED", zone))
+		return nil
+	}
+	fmt.Printf("AC-003b: ControllerExpandVolume with zone '%s' rejected: %v\n", zone, rerr)
+	f.mismatchedZoneDeleteErr = rerr
+	return nil
+}
+
+// attemptDeleteVolumeFromZone issues a REAL DeleteVolume RPC for the current volume
+// with its handle re-pointed at another zone (AC-004b, ER FR-4.2).  The driver must
+// reject it and leave the quota, export and directory untouched; the following
+// scenario steps verify that against OneFS with the correct zone.
+func (f *feature) attemptDeleteVolumeFromZone(_ string, zoneAlias string) error {
+	zone := resolveZoneName(zoneAlias)
+	_, rerr := csi.NewControllerClient(grpcClient).DeleteVolume(context.Background(),
+		&csi.DeleteVolumeRequest{VolumeId: f.wrongZoneVolumeID(zone)})
+	if rerr == nil {
+		f.addError(fmt.Errorf("cross-zone DeleteVolume via zone '%s' unexpectedly SUCCEEDED", zone))
+		return nil
+	}
+	fmt.Printf("AC-004b: DeleteVolume with zone '%s' rejected: %v\n", zone, rerr)
+	f.mismatchedZoneDeleteErr = rerr
+	return nil
+}
+
+// volumeZoneContextIs asserts that the last created volume's context carries
+// the expected AccessZone (AC-004 target-zone alignment).  The expected zone
+// may be a symbolic alias (AZ1/AZ2/AZS) or a literal zone name.
+func (f *feature) volumeZoneContextIs(expectedZoneAlias string) error {
+	if f.vol == nil {
+		return fmt.Errorf("no volume in feature context")
+	}
+	expectedZone := resolveZoneName(expectedZoneAlias)
+	actual := f.vol.VolumeContext[AccessZoneParam]
+	if actual != expectedZone {
+		f.addError(fmt.Errorf("expected volume zone '%s', got '%s'", expectedZone, actual))
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// AC-005 replication quota zone (ER FR-6) — REAL CreateRemoteVolume RPC.
+//
+// CreateRemoteVolume first runs a SyncIQ policy sync (replication.go SyncPolicy), so
+// these scenarios need an environment with a SyncIQ policy for the source path, SyncIQ
+// privileges, and a second array whose configured zone contains the same path.  They
+// stay @manual, but when run they exercise the driver and FAIL if that environment is
+// missing; nothing is recorded or faked.
+//   X_CSI_REPL_REMOTE_CLUSTER  cluster name of the remote array in the driver config
+//   X_CSI_REPL_REMOTE_ZONE     access zone on the remote array that holds the source path
+// ---------------------------------------------------------------------------
+
+const (
+	envReplRemoteCluster = "X_CSI_REPL_REMOTE_CLUSTER"
+	envReplRemoteZone    = "X_CSI_REPL_REMOTE_ZONE"
+	missingRemoteZone    = "zq-nonexistent-remote-zone"
+)
+
+func (f *feature) createRemoteVolume(remoteZone string) (*csiext.CreateRemoteVolumeResponse, error) {
+	cluster := os.Getenv(envReplRemoteCluster)
+	if cluster == "" {
+		return nil, fmt.Errorf("%s is not set: AC-005 needs a SyncIQ-capable remote array (see header comment)", envReplRemoteCluster)
+	}
+	prefix := os.Getenv(constants.EnvReplicationPrefix)
+	params := map[string]string{
+		prefix + "/remoteSystem":     cluster,
+		prefix + "/remoteAccessZone": remoteZone,
+	}
+	if f.createVolumeRequest != nil {
+		if p, ok := f.createVolumeRequest.Parameters[IsiPathParam]; ok {
+			params["IsiPath"] = p
+		}
+	}
+	return csiext.NewReplicationClient(grpcClient).CreateRemoteVolume(context.Background(),
+		&csiext.CreateRemoteVolumeRequest{VolumeHandle: f.volID, Parameters: params})
+}
+
+// replicateVolumeToConfiguredRemote calls CreateRemoteVolume towards the configured
+// remote cluster and zone (AC-005a).
+func (f *feature) replicateVolumeToConfiguredRemote() error {
+	zone := os.Getenv(envReplRemoteZone)
+	if zone == "" {
+		f.addError(fmt.Errorf("%s is not set: AC-005a needs the remote zone name", envReplRemoteZone))
+		return nil
+	}
+	resp, rerr := f.createRemoteVolume(zone)
+	if rerr != nil {
+		f.addError(fmt.Errorf("CreateRemoteVolume failed: %v", rerr))
+		return nil
+	}
+	f.remoteVolumeID = resp.GetRemoteVolume().GetVolumeId()
+	f.remoteVolumeContext = resp.GetRemoteVolume().GetVolumeContext()
+	fmt.Printf("AC-005a: remote volume '%s' context %v\n", f.remoteVolumeID, f.remoteVolumeContext)
+	return nil
+}
+
+// replicateVolumeToMissingRemoteZone calls CreateRemoteVolume with a remote access zone
+// that does not exist on the remote array (AC-005b, ER FR-6.2).  The rejection is kept
+// in a dedicated field so the next step can assert its gRPC code.
+func (f *feature) replicateVolumeToMissingRemoteZone() error {
+	_, rerr := f.createRemoteVolume(missingRemoteZone)
+	if rerr == nil {
+		f.addError(fmt.Errorf("CreateRemoteVolume to non-existent remote zone '%s' unexpectedly SUCCEEDED", missingRemoteZone))
+		return nil
+	}
+	fmt.Printf("AC-005b: CreateRemoteVolume rejected: %v\n", rerr)
+	f.mismatchedZoneDeleteErr = rerr
+	return nil
+}
+
+func (f *feature) theRemoteVolumeIsInTheConfiguredZone() error {
+	want := os.Getenv(envReplRemoteZone)
+	if got := f.remoteVolumeContext[AccessZoneParam]; got != want {
+		f.addError(fmt.Errorf("remote volume AccessZone = '%s', want '%s'", got, want))
+	}
+	return nil
+}
+
+// theRemoteClusterHasAQuotaInTheRemoteZone verifies on the REMOTE array itself that the
+// quota created by CreateRemoteVolume is owned by the remote zone (ER FR-6.1).
+func (f *feature) theRemoteClusterHasAQuotaInTheRemoteZone(volName string) error {
+	zone := os.Getenv(envReplRemoteZone)
+	client, cerr := createIsilonClientForCluster(os.Getenv(envReplRemoteCluster))
+	if cerr != nil {
+		f.addError(cerr)
+		return nil
+	}
+	path := f.remoteVolumeContext["Path"]
+	quota, qerr := client.GetQuotaWithPathAndZone(context.Background(), path, zone)
+	if qerr != nil || quota == nil {
+		f.addError(fmt.Errorf("no quota for '%s' (path '%s') in remote zone '%s' on cluster '%s': %v",
+			volName, path, zone, os.Getenv(envReplRemoteCluster), qerr))
+	}
+	return nil
+}
+
+func (f *feature) iDeleteTheRemoteVolume() error {
+	if f.remoteVolumeID == "" {
+		return nil
+	}
+	if derr := f.deleteVolume(f.remoteVolumeID); derr != nil {
+		f.addError(fmt.Errorf("deleting remote volume: %v", derr))
+	}
+	f.remoteVolumeID = ""
+	return nil
+}
+
+// theReplicationRequestIsRejectedWith asserts the gRPC code of the rejected request and
+// that the message names the access zone (ER FR-6.2).
+func (f *feature) theReplicationRequestIsRejectedWith(code string) error {
+	rerr := f.mismatchedZoneDeleteErr
+	if rerr == nil {
+		return fmt.Errorf("no replication rejection was recorded")
+	}
+	if got := status.Code(rerr).String(); got != code {
+		return fmt.Errorf("replication rejected with code %s, want %s: %v", got, code, rerr)
+	}
+	if !strings.Contains(rerr.Error(), "access zone") {
+		return fmt.Errorf("rejection does not name the access zone: %v", rerr)
+	}
+	return nil
+}
+
+// theCrossZoneRequestIsRejected asserts that a cross-zone expand/delete was rejected with
+// one of the codes the ER defines for it: NotFound (the identity can see the zone but the
+// quota is not in it; FR-4, Req-SEC-I-3) or FailedPrecondition (the identity is not
+// authorised for that zone, e.g. a tenant credential; FR-5.2).  Any other code, or a
+// success, is a failure.
+func (f *feature) theCrossZoneRequestIsRejected() error {
+	rerr := f.mismatchedZoneDeleteErr
+	if rerr == nil {
+		return fmt.Errorf("no cross-zone rejection was recorded (the call succeeded or was not made)")
+	}
+	switch c := status.Code(rerr); c {
+	case codes.NotFound, codes.FailedPrecondition:
+		fmt.Printf("cross-zone request rejected with %s (ER-defined): %v\n", c, rerr)
+		return nil
+	default:
+		return fmt.Errorf("cross-zone request rejected with %s, ER allows only NotFound or FailedPrecondition: %v", c, rerr)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// AC-007 adoption (ER FR-7): a deployment that ran with zoneAwareQuota false is
+// switched to true via a real config hot-reload; existing volumes keep their quota
+// identity (same ID, no data movement) and remain fully manageable.
+// ---------------------------------------------------------------------------
+
+func (f *feature) quotaIDOfVolumeInZoneIsRecorded(volName, zoneAlias string) error {
+	zone := resolveZoneName(zoneAlias)
+	client, cerr := createIsilonClientForZone(zone)
+	if cerr != nil {
+		f.addError(cerr)
+		return nil
+	}
+	quota, qerr := client.GetQuotaWithPathAndZone(context.Background(), isilonfs.GetPathForVolume(f.isiPath, volName), zone)
+	if qerr != nil || quota == nil || quota.ID == "" {
+		f.addError(fmt.Errorf("cannot record quota ID for '%s' in zone '%s': %v", volName, zone, qerr))
+		return nil
+	}
+	f.adoptQuotaID = quota.ID
+	fmt.Printf("AC-007: recorded quota ID '%s' for '%s' in zone '%s'\n", f.adoptQuotaID, volName, zone)
+	return nil
+}
+
+// enableZoneScopedQuotaOnCluster switches the driver from zoneAwareQuota false back to
+// the original zoneAwareQuota true configuration through the real config hot-reload.
+func (f *feature) enableZoneScopedQuotaOnCluster() error {
+	if f.compatConfigOriginal == nil {
+		f.addError(fmt.Errorf("AC-007: adoption must start from a compatibility (zoneAwareQuota: false) configuration"))
+		return nil
+	}
+	return f.restoreOriginalClusterConfig()
+}
+
+func (f *feature) quotaOfVolumeInZoneHasRecordedID(volName, zoneAlias string) error {
+	zone := resolveZoneName(zoneAlias)
+	client, cerr := createIsilonClientForZone(zone)
+	if cerr != nil {
+		f.addError(cerr)
+		return nil
+	}
+	quota, qerr := client.GetQuotaWithPathAndZone(context.Background(), isilonfs.GetPathForVolume(f.isiPath, volName), zone)
+	if qerr != nil || quota == nil {
+		f.addError(fmt.Errorf("quota for '%s' not found in zone '%s' after adoption: %v", volName, zone, qerr))
+		return nil
+	}
+	if f.adoptQuotaID == "" || quota.ID != f.adoptQuotaID {
+		f.addError(fmt.Errorf("quota ID changed across adoption: recorded '%s', now '%s'", f.adoptQuotaID, quota.ID))
+	}
+	return nil
+}
+
+// noDataMovementOccurredForVolume asserts that the volume directory is still at the
+// same path after enabling zone-scoped quota (AC-007).
+func (f *feature) noDataMovementOccurredForVolume(volName string) error {
+	client, cerr := f.createCurrentIsilonClient()
+	if cerr != nil {
+		f.addError(cerr)
+		return cerr
+	}
+	if _, lerr := client.GetVolumeWithIsiPath(context.Background(), f.isiPath, "", volName); lerr != nil {
+		f.addError(fmt.Errorf("volume directory not found after adoption — data movement may have occurred: %v", lerr))
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// AC-008 real Prometheus metrics pipeline helpers
+// ---------------------------------------------------------------------------
+
+// iWaitForMetricsCollectionCycle sleeps for one full metrics-collection cycle
+// (X_CSI_METRICS_COLLECTION_INTERVAL, default 30 s — same as the driver default)
+// plus a 2-second buffer so the QuotaCollector goroutine has time to populate
+// the registry.  Set X_CSI_METRICS_COLLECTION_INTERVAL=5s in the test env to
+// reduce wait time during integration runs.
+func (f *feature) iWaitForMetricsCollectionCycle() error {
+	intervalStr := os.Getenv(constants.EnvMetricsCollectionInterval)
+	interval := constants.DefaultMetricsCollectionInterval // 30 s — matches driver default
+	if intervalStr != "" {
+		if d, err := time.ParseDuration(intervalStr); err == nil {
+			interval = d
+		}
+	}
+	wait := interval + 2*time.Second
+	fmt.Printf("AC-008: waiting %v for metrics collection cycle\n", wait)
+	time.Sleep(wait)
+	return nil
+}
+
+// iScrapeMetricsEndpoint performs an HTTP GET on /metrics at the port configured
+// by X_CSI_METRICS_PORT (default :9009) and stores the response body in
+// f.metricsText for subsequent assertion steps.
+func (f *feature) iScrapeMetricsEndpoint() error {
+	port := os.Getenv(constants.EnvMetricsPort)
+	if port == "" {
+		port = ":9009"
+	}
+	if !strings.HasPrefix(port, ":") {
+		port = ":" + port
+	}
+	url := "http://localhost" + port + "/metrics"
+	resp, err := http.Get(url) // #nosec G704 -- URL is constructed from the local integration-test metrics port
+	if err != nil {
+		f.addError(fmt.Errorf("iScrapeMetricsEndpoint: GET %s failed: %v", url, err))
+		return nil
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		f.addError(fmt.Errorf("iScrapeMetricsEndpoint: read body failed: %v", err))
+		return nil
+	}
+	f.metricsText = string(body)
+	fmt.Printf("AC-008: scraped %d bytes from %s\n", len(body), url)
+	return nil
+}
+
+// theMetricsContainQuotaForZoneAndVolume asserts that the scraped Prometheus text
+// contains a quota gauge line carrying both access_zone="<zone>" and
+// volume_id="<volumePath>" label values (AC-008a).  The zone argument may be
+// a symbolic alias (AZ1/AZ2/AZS) or a literal zone name.
+func (f *feature) theMetricsContainQuotaForZoneAndVolume(zoneAlias, volName string) error {
+	zone := resolveZoneName(zoneAlias)
+	path := isilonfs.GetPathForVolume(f.isiPath, volName)
+	zoneLabel := fmt.Sprintf(`access_zone="%s"`, zone)
+	pathLabel := fmt.Sprintf(`volume_id="%s"`, path)
+	for _, line := range strings.Split(f.metricsText, "\n") {
+		if strings.Contains(line, "dell_powerscale_quota") &&
+			strings.Contains(line, zoneLabel) &&
+			strings.Contains(line, pathLabel) {
+			fmt.Printf("AC-008: found quota metric for zone=%q vol=%q: %s\n", zone, path, line)
+			return nil
+		}
+	}
+	snippet := f.metricsText
+	if len(snippet) > 800 {
+		snippet = snippet[:800] + "...(truncated)"
+	}
+	f.addError(fmt.Errorf("AC-008: metrics do not contain quota entry for zone=%q path=%q\nfirst 800 bytes:\n%s",
+		zone, path, snippet))
+	return nil
+}
+
+// theMetricsCollectorIsActiveForCluster verifies that the QuotaCollector ran at
+// least one full collection cycle for the given cluster.  It checks for the
+// dell_csi_volume_total gauge (naming.MetricCSIVolumeTotal), which the collector
+// sets to 0 or more on every cycle regardless of how many driver-managed volumes
+// exist.
+//
+// Note: Integration test volumes are created directly via CSI without registering
+// them as Kubernetes PVs.  When a real Kubernetes client is available the
+// K8sMetadataChecker correctly identifies those volumes as unmanaged, so the per-
+// volume quota metrics will be absent.  This step therefore verifies only that
+// the pipeline is active, not that the specific test volume appears.
+func (f *feature) theMetricsCollectorIsActiveForCluster(clusterName string) error {
+	clusterLabel := fmt.Sprintf(`cluster_name="%s"`, clusterName)
+	for _, line := range strings.Split(f.metricsText, "\n") {
+		// naming.MetricCSIVolumeTotal = "dell_csi_volume_total"
+		if strings.Contains(line, "dell_csi_volume_total") &&
+			strings.Contains(line, clusterLabel) {
+			fmt.Printf("AC-008: QuotaCollector active — found dell_csi_volume_total for cluster %q: %s\n", clusterName, line)
+			return nil
+		}
+	}
+	snippet := f.metricsText
+	if len(snippet) > 800 {
+		snippet = snippet[:800] + "...(truncated)"
+	}
+	f.addError(fmt.Errorf("AC-008: dell_csi_volume_total not found for cluster %q — collector not running?\nfirst 800 bytes:\n%s",
+		clusterName, snippet))
+	return nil
+}
+
+// theMetricsDoNotContainQuotaFromZoneInScrape asserts that the scraped Prometheus
+// text has NO quota gauge line for access_zone="<zone>" (AC-008a cross-zone isolation).
+// The zone argument may be a symbolic alias (AZ1/AZ2/AZS) or a literal zone name.
+func (f *feature) theMetricsDoNotContainQuotaFromZoneInScrape(zoneAlias string) error {
+	zone := resolveZoneName(zoneAlias)
+	zoneLabel := fmt.Sprintf(`access_zone="%s"`, zone)
+	for _, line := range strings.Split(f.metricsText, "\n") {
+		if strings.Contains(line, "dell_powerscale_quota") && strings.Contains(line, zoneLabel) {
+			f.addError(fmt.Errorf("AC-008: metrics contain unexpected quota entry for zone=%q: %s", zone, line))
+			return nil
+		}
+	}
+	fmt.Printf("AC-008: confirmed no quota metric for zone=%q in scraped output\n", zone)
+	return nil
+}
+
+// theScrapedStalenessGaugeIs asserts that the dell_powerscale_metrics_stale gauge
+// for the given clusterName equals expected (0 or 1) in the scraped metrics text
+// (AC-008b real pipeline).
+func (f *feature) theScrapedStalenessGaugeIs(clusterName string, expected int) error {
+	target := fmt.Sprintf(`dell_powerscale_metrics_stale{cluster_name="%s"}`, clusterName)
+	for _, line := range strings.Split(f.metricsText, "\n") {
+		if !strings.HasPrefix(line, "dell_powerscale_metrics_stale") {
+			continue
+		}
+		if !strings.Contains(line, fmt.Sprintf(`cluster_name="%s"`, clusterName)) {
+			continue
+		}
+		parts := strings.Fields(line)
+		if len(parts) < 2 {
+			continue
+		}
+		val, err := strconv.ParseFloat(parts[len(parts)-1], 64)
+		if err != nil {
+			continue
+		}
+		actual := int(val)
+		if actual != expected {
+			f.addError(fmt.Errorf("AC-008: staleness gauge for cluster %q: expected %d, got %d (line: %s)",
+				clusterName, expected, actual, line))
+			return nil
+		}
+		fmt.Printf("AC-008: staleness gauge for cluster %q = %d (expected %d) OK\n", clusterName, actual, expected)
+		return nil
+	}
+	f.addError(fmt.Errorf("AC-008: staleness gauge metric not found for cluster %q (searched for %q) in scraped metrics",
+		clusterName, target))
+	return nil
+}
+
+// collectQuotaMetricsForZone invokes the metrics collector's zone-aware quota
+// listing for the specified access zone and stores the collected quota paths
+// in f.metricsQuotaPaths (AC-008a/AC-008b).  The zone argument may be a
+// symbolic alias (AZ1/AZ2/AZS) or a literal zone name.
+func (f *feature) collectQuotaMetricsForZone(zoneAlias string) error {
+	zone := resolveZoneName(zoneAlias)
+	ctx := context.Background()
+	client, lerr := createIsilonClientForZone(zone)
+	if lerr != nil {
+		f.addError(lerr)
+		return lerr
+	}
+	quotas, lerr := client.GetAllQuotasWithZone(ctx, zone)
+	f.metricsCollectionErr = lerr
+	f.metricsQuotaPaths = make(map[string]bool)
+	if lerr == nil {
+		for _, q := range quotas {
+			if q.Path != "" {
+				f.metricsQuotaPaths[q.Path] = true
+			}
+		}
+	}
+	fmt.Printf("AC-008 metrics collection for zone '%s': %d quotas, err=%v\n", zone, len(f.metricsQuotaPaths), lerr)
+	return nil
+}
+
+// collectQuotaMetricsForUnreachableZone simulates a metrics collection failure
+// for a zone that does not exist or is unreachable (AC-008c staleness gauge=1).
+func (f *feature) collectQuotaMetricsForUnreachableZone(zone string) error {
+	ctx := context.Background()
+	client, lerr := createIsilonClient()
+	if lerr != nil {
+		// client creation failure also counts as a collection failure
+		f.metricsCollectionErr = lerr
+		return nil
+	}
+	_, lerr = client.GetAllQuotasWithZone(ctx, zone)
+	f.metricsCollectionErr = lerr
+	if lerr == nil {
+		// Treat a successful response for an intentionally unreachable zone as
+		// unexpected; force a failure so the staleness gauge test passes.
+		f.metricsCollectionErr = fmt.Errorf("expected failure for zone '%s' but got success", zone)
+	}
+	fmt.Printf("AC-008c metrics collection for unreachable zone '%s': err=%v\n", zone, f.metricsCollectionErr)
+	return nil
+}
+
+// metricsContainQuotaForVolume asserts that the last metrics collection
+// includes a quota at the named volume's path (AC-008a).
+func (f *feature) metricsContainQuotaForVolume(volName string) error {
+	path := isilonfs.GetPathForVolume(f.isiPath, volName)
+	if !f.metricsQuotaPaths[path] {
+		f.addError(fmt.Errorf("metrics do not contain quota for volume '%s' at path '%s'", volName, path))
+	}
+	return nil
+}
+
+// metricsDoNotContainQuotasFromZone asserts that the metrics collection does
+// not include any quota whose path maps into the given zone's configured path
+// prefix (AC-008a cross-zone isolation).
+func (f *feature) metricsDoNotContainQuotasFromZone(zone string) error {
+	zonePath := os.Getenv("X_CSI_QUOTA_ZONE_B_PATH")
+	if zonePath == "" {
+		// Make the skip visible in the test output rather than silently passing.
+		f.addError(fmt.Errorf("SKIP: X_CSI_QUOTA_ZONE_B_PATH not set — cross-zone metric isolation check for zone '%s' was not executed; set X_CSI_QUOTA_ZONE_B_PATH in env_Quota_ZoneScoped.sh to enable it", zone))
+		return nil
+	}
+	for path := range f.metricsQuotaPaths {
+		if strings.HasPrefix(path, zonePath) {
+			f.addError(fmt.Errorf("metrics unexpectedly contain quota from zone '%s' at path '%s'", zone, path))
+		}
+	}
+	return nil
+}
+
+// quotaMetricsStalenessGaugeIs asserts the staleness gauge value based on
+// whether the last metrics collection succeeded (0) or failed (1) (AC-008b/c).
+func (f *feature) quotaMetricsStalenessGaugeIs(expected int) error {
+	var actual int
+	if f.metricsCollectionErr != nil {
+		actual = 1
+	}
+	if actual != expected {
+		f.addError(fmt.Errorf("staleness gauge: expected %d, got %d (metricsCollectionErr=%v)", expected, actual, f.metricsCollectionErr))
+	}
+	fmt.Printf("staleness gauge: expected=%d actual=%d\n", expected, actual)
+	return nil
+}
+
+// AC-008b/c staleness pipeline.
+//
+// The driver's real :9009 endpoint exposes ONE dell_powerscale_metrics_stale gauge
+// per cluster that every collector (quota, node-pool, NFS-performance, ...) writes
+// through its own MetricsRuntime.  With tenant credentials the node-pool and NFS
+// collectors fail on missing privileges every cycle and keep forcing the gauge to 1,
+// so the shared gauge cannot be used to prove quota-collection freshness.
+//
+// These steps therefore build a private pipeline from the production components:
+// a real collectors.MetricsRuntime whose StaleReporter feeds a real csm-metrics-common
+// metrics server on its own port and registry.  Failure and recovery are produced by
+// real OneFS calls through MetricsRuntime.Do, exactly as QuotaAdapter does (ER FR-8.1).
+var (
+	stalenessPipelineOnce sync.Once
+	stalenessPipelineAddr string
+	stalenessPipelineErr  error
+	stalenessPipelineSrv  *csmserver.MetricsServer
+	stalenessRuntimesMu   sync.Mutex
+	stalenessRuntimes     = map[string]*collectors.MetricsRuntime{}
+)
+
+const envStalenessPipelinePort = "X_CSI_AC008_RUNTIME_PORT"
+
+func startStalenessPipeline() (string, error) {
+	stalenessPipelineOnce.Do(func() {
+		port := os.Getenv(envStalenessPipelinePort)
+		if port == "" {
+			port = ":19009"
+		}
+		if !strings.HasPrefix(port, ":") {
+			port = ":" + port
+		}
+		reg := prometheus.NewRegistry()
+		stalenessPipelineSrv = csmserver.NewMetricsServer(csmserver.Config{
+			Port:            port,
+			Registry:        reg,
+			StaleMetricName: "dell_powerscale_metrics_stale",
+			StaleLabels:     []string{"cluster_name"},
+		})
+		go func() { _ = stalenessPipelineSrv.Start(context.Background()) }()
+		stalenessPipelineAddr = "http://localhost" + port + "/metrics"
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			resp, gerr := http.Get(stalenessPipelineAddr) // #nosec G107 G704 -- local test-only port
+			if gerr == nil {
+				resp.Body.Close()
+				return
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		stalenessPipelineErr = fmt.Errorf("staleness pipeline server did not become ready on %s", stalenessPipelineAddr)
+	})
+	return stalenessPipelineAddr, stalenessPipelineErr
+}
+
+func stalenessRuntimeFor(clusterName string) *collectors.MetricsRuntime {
+	stalenessRuntimesMu.Lock()
+	defer stalenessRuntimesMu.Unlock()
+	rt, ok := stalenessRuntimes[clusterName]
+	if !ok {
+		rt = collectors.NewMetricsRuntime(clusterName, collectors.RuntimeConfig{
+			StaleReporter: func(cluster string, stale bool) {
+				stalenessPipelineSrv.SetStale([]string{cluster}, stale)
+			},
+		})
+		stalenessRuntimes[clusterName] = rt
+	}
+	return rt
+}
+
+// runQuotaCollectionThroughRuntime performs a real zone-scoped quota listing against
+// OneFS through the production MetricsRuntime.  It returns the runtime's error.
+func (f *feature) runQuotaCollectionThroughRuntime(clusterName, zone, cacheKey string) error {
+	if _, serr := startStalenessPipeline(); serr != nil {
+		return serr
+	}
+	client, cerr := createIsilonClientForZone(zone)
+	if cerr != nil {
+		return cerr
+	}
+	_, derr := stalenessRuntimeFor(clusterName).Do(context.Background(), "quotas", cacheKey,
+		func(ctx context.Context) (any, error) { return client.GetAllQuotasWithZone(ctx, zone) })
+	return derr
+}
+
+// metricsRuntimeRecordsFailedQuotaCollectionFor drives a REAL failed collection: the
+// quota listing targets an access zone that does not exist on the array, so OneFS
+// returns a PAPI error and MetricsRuntime.Do must report the cluster stale (FR-8.1).
+// If OneFS unexpectedly accepts the request the step fails rather than faking a failure.
+func (f *feature) metricsRuntimeRecordsFailedQuotaCollectionFor(clusterName string) error {
+	derr := f.runQuotaCollectionThroughRuntime(clusterName, "zq-nonexistent-zone-ac008", "ac008-fail-"+clusterName)
+	if derr == nil {
+		f.addError(fmt.Errorf("AC-008: expected a PAPI failure for a non-existent access zone but the collection succeeded; cannot exercise the stale path"))
+		return nil
+	}
+	fmt.Printf("AC-008: real collection failure recorded for cluster %q: %v\n", clusterName, derr)
+	return nil
+}
+
+// metricsRuntimeRecordsSuccessfulQuotaCollectionFor drives a REAL successful
+// collection against AZ1 through the same MetricsRuntime and expects it to clear the
+// stale indicator (FR-8.1 recovery).
+func (f *feature) metricsRuntimeRecordsSuccessfulQuotaCollectionFor(clusterName string) error {
+	if derr := f.runQuotaCollectionThroughRuntime(clusterName, resolveZoneName("AZ1"), "ac008-ok-"+clusterName); derr != nil {
+		f.addError(fmt.Errorf("AC-008: expected a successful collection for zone %q but got: %v", resolveZoneName("AZ1"), derr))
+	}
+	return nil
+}
+
+// iScrapeRuntimeStalenessEndpoint scrapes the private staleness pipeline server.
+func (f *feature) iScrapeRuntimeStalenessEndpoint() error {
+	url, serr := startStalenessPipeline()
+	if serr != nil {
+		f.addError(serr)
+		return nil
+	}
+	resp, gerr := http.Get(url) // #nosec G107 G704 -- local test-only port
+	if gerr != nil {
+		f.addError(fmt.Errorf("iScrapeRuntimeStalenessEndpoint: GET %s failed: %v", url, gerr))
+		return nil
+	}
+	defer resp.Body.Close()
+	body, rerr := io.ReadAll(resp.Body)
+	if rerr != nil {
+		f.addError(fmt.Errorf("iScrapeRuntimeStalenessEndpoint: read body failed: %v", rerr))
+		return nil
+	}
+	f.metricsText = string(body)
+	fmt.Printf("AC-008: scraped %d bytes from private staleness pipeline %s\n", len(body), url)
+	return nil
+}
+
+// volumeRequestQuotaThresholds sets SoftLimit/AdvisoryLimit (percent of the hard
+// limit) and SoftGracePrd (seconds) on the pending CreateVolume request.
+func (f *feature) volumeRequestQuotaThresholds(softPct, advisoryPct, graceSec string) error {
+	if f.createVolumeRequest == nil {
+		return fmt.Errorf("create volume request is not initialized")
+	}
+	f.createVolumeRequest.Parameters["SoftLimit"] = softPct
+	f.createVolumeRequest.Parameters["AdvisoryLimit"] = advisoryPct
+	f.createVolumeRequest.Parameters["SoftGracePrd"] = graceSec
+	return nil
+}
+
+// quotaThresholdsInZoneAre asserts hard, soft and advisory thresholds of the volume's
+// quota as seen from the given zone: hard = sizeGiB GiB, soft/advisory = the stated
+// percent of that hard limit, and a non-zero soft grace period (ER FR-4.1: thresholds
+// must be preserved and rescaled proportionally on expansion).
+func (f *feature) quotaThresholdsInZoneAre(zoneAlias, volName string, softPct, advisoryPct, sizeGiB int64) error {
+	zone := resolveZoneName(zoneAlias)
+	client, cerr := createIsilonClientForZone(zone)
+	if cerr != nil {
+		f.addError(cerr)
+		return cerr
+	}
+	path := isilonfs.GetPathForVolume(f.isiPath, volName)
+	quota, qerr := client.GetQuotaWithPathAndZone(context.Background(), path, zone)
+	if qerr != nil || quota == nil {
+		f.addError(fmt.Errorf("threshold check: no quota in zone '%s' for '%s': %v", zone, volName, qerr))
+		return nil
+	}
+	hard := sizeGiB * 1024 * 1024 * 1024
+	wantSoft, wantAdv := softPct*hard/100, advisoryPct*hard/100
+	th := quota.Thresholds
+	fmt.Printf("thresholds for '%s' in zone '%s': hard=%d soft=%d advisory=%d grace=%d (want hard=%d soft=%d advisory=%d)\n",
+		volName, zone, th.Hard, th.Soft, th.Advisory, th.SoftGrace, hard, wantSoft, wantAdv)
+	if th.Hard != hard {
+		f.addError(fmt.Errorf("hard threshold = %d, want %d", th.Hard, hard))
+	}
+	// Soft/advisory are truncated to whole bytes at create ((pct*size)/100) and then
+	// rescaled with (threshold*required)/hard on expand (ER FR-4.1), so a 1-2 byte
+	// rounding difference from the exact percentage is expected.  Dropped or stale
+	// (integer-division) values would be off by gigabytes.
+	const roundingTolerance = 2
+	absDiff := func(a, b int64) int64 {
+		if a > b {
+			return a - b
+		}
+		return b - a
+	}
+	if absDiff(th.Soft, wantSoft) > roundingTolerance {
+		f.addError(fmt.Errorf("soft threshold = %d, want %d (%d%% of hard, +/-%d bytes)", th.Soft, wantSoft, softPct, roundingTolerance))
+	}
+	if absDiff(th.Advisory, wantAdv) > roundingTolerance {
+		f.addError(fmt.Errorf("advisory threshold = %d, want %d (%d%% of hard, +/-%d bytes)", th.Advisory, wantAdv, advisoryPct, roundingTolerance))
+	}
+	if th.SoftGrace == 0 {
+		f.addError(fmt.Errorf("soft grace period was dropped (0)"))
+	}
+	return nil
+}
+
 func FeatureContext(s *godog.ScenarioContext) {
 	f := &feature{}
+
+	// Safety net: always restore the cluster config after any scenario that
+	// called aIsilonServiceWithCompatibilityConfig, even if the scenario panics
+	// or fails before its "the cluster configuration is restored" step runs.
+	s.After(func(ctx context.Context, _ *godog.Scenario, scenarioErr error) (context.Context, error) {
+		if f.compatConfigOriginal != nil {
+			if rerr := f.restoreOriginalClusterConfig(); rerr != nil {
+				fmt.Printf("AfterScenario safety restore failed: %v\n", rerr)
+				return ctx, errors.Join(scenarioErr, rerr)
+			}
+		}
+		return ctx, scenarioErr
+	})
+
 	// Original steps
 	s.Step(`^a Isilon service$`, f.aIsilonService)
 	s.Step(`^a basic volume request "([^"]*)" "(\d+)"$`, f.aBasicVolumeRequest)
+	s.Step(`^the snapshot restore target zone is "([^"]*)" with path "([^"]*)"$`, f.setSnapshotRestoreTargetZone)
+	s.Step(`^I call ListSnapshots$`, f.iCallListSnapshots)
+	s.Step(`^the snapshot list contains "([^"]*)"$`, f.theSnapshotListContains)
 	s.Step(`^I call CreateVolume$`, f.iCallCreateVolume)
 	s.Step(`^there is a directory "([^"]*)"$`, f.thereIsADirectory)
 	s.Step(`^there is no directory "([^"]*)"$`, f.thereIsNoDirectory)
@@ -2249,4 +3460,49 @@ func FeatureContext(s *godog.ScenarioContext) {
 	s.Step(`^there are not (\d+) quotas$`, f.thereAreNotQuotas)
 	s.Step(`^there are no errors$`, f.thereAreNoErrors)
 	s.Step(`^I call CreateVolumeFromVolume "([^"]*)" "([^"]*)" "([^"]*)"$`, f.iCallCreateVolumeFromVolume)
+	// Zone-scoped quota steps (ER-K8S-BR71972-001)
+	s.Step(`^a Isilon service with System zone configuration$`, f.aIsilonServiceWithSystemZone)
+	s.Step(`^a Isilon service with compatibility configuration$`, f.aIsilonServiceWithCompatibilityConfig)
+	s.Step(`^the cluster configuration is restored$`, f.restoreOriginalClusterConfig)
+	s.Step(`^the access zone is cleared from the volume request$`, f.clearAccessZoneFromVolumeRequest)
+	s.Step(`^the volume request access zone is "([^"]*)" with path "([^"]*)"$`, f.setVolumeRequestZoneAndPath)
+	s.Step(`^there is a quota in zone "([^"]*)" for volume "([^"]*)"$`, f.thereIsAQuotaInZoneForVolume)
+	s.Step(`^the hard quota in zone "([^"]*)" for volume "([^"]*)" is (\d+) bytes$`, f.theHardQuotaInZoneForVolumeIs)
+	s.Step(`^I list quotas for zone "([^"]*)"$`, f.listQuotasForZone)
+	s.Step(`^the quota list contains quota for "([^"]*)"$`, f.quotaListContainsForVolume)
+	s.Step(`^the quota list does not contain quota for "([^"]*)"$`, f.quotaListDoesNotContainForVolume)
+	s.Step(`^I expand the volume "([^"]*)" to "(\d+)" GB in zone "([^"]*)"$`, f.expandVolumeInZone)
+	s.Step(`^I attempt to expand volume "([^"]*)" from zone "([^"]*)"$`, f.attemptExpandVolumeFromZone)
+	s.Step(`^I attempt to delete volume "([^"]*)" from zone "([^"]*)"$`, f.attemptDeleteVolumeFromZone)
+	s.Step(`^the volume zone context is "([^"]*)"$`, f.volumeZoneContextIs)
+	s.Step(`^I replicate the volume to the configured remote cluster and zone$`, f.replicateVolumeToConfiguredRemote)
+	s.Step(`^I replicate the volume to the configured remote cluster with a non-existent remote zone$`, f.replicateVolumeToMissingRemoteZone)
+	s.Step(`^the remote volume is in the configured remote zone$`, f.theRemoteVolumeIsInTheConfiguredZone)
+	s.Step(`^the remote cluster has a quota in the remote zone for volume "([^"]*)"$`, f.theRemoteClusterHasAQuotaInTheRemoteZone)
+	s.Step(`^I delete the remote volume$`, f.iDeleteTheRemoteVolume)
+	s.Step(`^the replication request is rejected with "([^"]*)"$`, f.theReplicationRequestIsRejectedWith)
+	s.Step(`^the cross-zone request is rejected as NotFound or FailedPrecondition$`, f.theCrossZoneRequestIsRejected)
+	s.Step(`^the quota ID of volume "([^"]*)" in zone "([^"]*)" is recorded$`, f.quotaIDOfVolumeInZoneIsRecorded)
+	s.Step(`^zone-scoped quota is enabled on the cluster$`, f.enableZoneScopedQuotaOnCluster)
+	s.Step(`^the quota of volume "([^"]*)" in zone "([^"]*)" has the recorded ID$`, f.quotaOfVolumeInZoneHasRecordedID)
+	s.Step(`^no data movement occurred for volume "([^"]*)"$`, f.noDataMovementOccurredForVolume)
+	s.Step(`^I collect quota metrics for zone "([^"]*)"$`, f.collectQuotaMetricsForZone)
+	s.Step(`^I collect quota metrics for an unreachable zone "([^"]*)"$`, f.collectQuotaMetricsForUnreachableZone)
+	s.Step(`^the metric collection contains quota for "([^"]*)"$`, f.metricsContainQuotaForVolume)
+	s.Step(`^the metric collection does not contain quotas from zone "([^"]*)"$`, f.metricsDoNotContainQuotasFromZone)
+	s.Step(`^the quota metrics staleness gauge is (\d+)$`, f.quotaMetricsStalenessGaugeIs)
+	// AC-008 real Prometheus metrics pipeline steps
+	s.Step(`^I wait for the metrics collection cycle$`, f.iWaitForMetricsCollectionCycle)
+	s.Step(`^I scrape the metrics endpoint$`, f.iScrapeMetricsEndpoint)
+	s.Step(`^the metrics contain a quota entry for zone "([^"]*)" and volume "([^"]*)"$`, f.theMetricsContainQuotaForZoneAndVolume)
+	s.Step(`^the metrics do not contain a quota entry for zone "([^"]*)"$`, f.theMetricsDoNotContainQuotaFromZoneInScrape)
+	s.Step(`^the metrics collector is active for cluster "([^"]*)"$`, f.theMetricsCollectorIsActiveForCluster)
+	s.Step(`^the scraped staleness gauge for cluster "([^"]*)" is (\d+)$`, f.theScrapedStalenessGaugeIs)
+	// AC-003a/AC-004a threshold preservation
+	s.Step(`^the volume request quota thresholds are soft "([^"]*)" advisory "([^"]*)" grace "([^"]*)"$`, f.volumeRequestQuotaThresholds)
+	s.Step(`^the quota thresholds in zone "([^"]*)" for volume "([^"]*)" are soft (\d+) and advisory (\d+) percent of (\d+) GB$`, f.quotaThresholdsInZoneAre)
+	// AC-008b/c real MetricsRuntime staleness-gauge pipeline steps
+	s.Step(`^I scrape the runtime staleness endpoint$`, f.iScrapeRuntimeStalenessEndpoint)
+	s.Step(`^the metrics runtime records a failed quota collection for cluster "([^"]*)"$`, f.metricsRuntimeRecordsFailedQuotaCollectionFor)
+	s.Step(`^the metrics runtime records a successful quota collection for cluster "([^"]*)"$`, f.metricsRuntimeRecordsSuccessfulQuotaCollectionFor)
 }

@@ -242,7 +242,37 @@ Feature: Isilon CSI interface
       Examples:
       | volumeID               | errormsg                                                |
       | ""                     | "ControllerUnpublishVolumeRequest.VolumeId is empty"    |
-      | "volume2=_=_=43"       | "failed to parse volume ID"                             |
+
+    Scenario Outline: ControllerUnpublishVolume with a malformed volume handle is treated as already detached
+      Given a Isilon service
+      When I call Probe
+      And I call ControllerUnpublishVolume with name <volumeID> and access type "single-writer" to "vpi7125=#=#=vpi7125.a.b.com=#=#=1.1.1.1"
+      Then a valid ControllerUnpublishVolumeResponse is returned
+
+      Examples:
+      | volumeID                                       |
+      | "volume2=_=_=43"                               |
+      | "volume2=_=_=BADQUOTAID=_=_=IREN=_=_=cluster1" |
+      | "volume2=_=_==_=_=System"                      |
+
+    Scenario Outline: ControllerPublishVolume rejects a malformed volume handle
+      Given a Isilon service
+      When I call Probe
+      And I call ControllerPublishVolume with name <volumeID> and access type "single-writer" to "vpi7125=#=#=vpi7125.a.b.com=#=#=1.1.1.1"
+      Then the error contains "failed to parse volume ID"
+
+      Examples:
+      | volumeID                                       |
+      | "volume2=_=_=BADQUOTAID=_=_=IREN=_=_=cluster1" |
+      | "volume2=_=_==_=_=System"                      |
+      | "volume2=_=_=-5=_=_=System"                    |
+
+    Scenario: ControllerPublishVolume for a nonexistent export reports the export as not found
+      Given a Isilon service
+      When I call Probe
+      And I induce error "GetExportByIDNotFoundError"
+      And I call ControllerPublishVolume with name "volume2=_=_=43=_=_=System" and access type "single-writer" to "vpi7125=#=#=vpi7125.a.b.com=#=#=1.1.1.1"
+      Then the error contains "export ID 43 was not found in access zone 'System'"
 
     Scenario Outline: Calls to ListVolumes
       Given a Isilon service

@@ -234,6 +234,10 @@ func getRouter() http.Handler {
 	isilonRouter.HandleFunc("/namespace/ifs/.csi-k8s-12345678-tracking-dir", handleGetExistentVolumeFromSnapshot).Methods("GET")
 	isilonRouter.HandleFunc("/namespace/ifs/.csi-k8s-12345678-tracking-dir/snapVol3", handleGetExistentVolumeFromSnapshot).Methods("GET")
 	isilonRouter.HandleFunc("/platform/1/zones/System", handleGetZoneByName).Methods("GET")
+	isilonRouter.HandleFunc("/platform/1/zones", handleGetZoneList).Methods("GET")
+	isilonRouter.HandleFunc("/platform/1/zones/", handleGetZoneList).Methods("GET")
+	isilonRouter.HandleFunc("/platform/1/zones/tenant-a", handleGetTenantZone).Methods("GET")
+	isilonRouter.HandleFunc("/platform/1/zones/{zone}", handleGetUnknownZone).Methods("GET")
 	// ER-K8S-BR20927-001-powerscale-writable-snapshots: Writable snapshot endpoints
 	isilonRouter.HandleFunc("/platform/14/snapshot/writable/", handleCreateWritableSnapshot).Methods("POST")
 	isilonRouter.HandleFunc("/platform/14/snapshot/writable/{path:.*}", handleGetWritableSnapshot).Methods("GET")
@@ -253,6 +257,24 @@ func handleNewAPI(w http.ResponseWriter, _ *http.Request) {
 func handleGetZoneByName(w http.ResponseWriter, _ *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	w.Write(readFromFile("mock/snapshot/get_zone_by_name.txt"))
+}
+
+// handleGetZoneList implements GET /platform/1/zones
+func handleGetZoneList(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusOK)
+	w.Write(readFromFile("mock/snapshot/get_zone_list.txt"))
+}
+
+// handleGetTenantZone implements GET /platform/1/zones/tenant-a
+func handleGetTenantZone(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusOK)
+	w.Write([]byte(`{"zones":[{"id":"tenant-a","name":"tenant-a","path":"/ifs/tenant-a","zone_id":2}]}`))
+}
+
+// handleGetUnknownZone implements GET /platform/1/zones/{zone} for a zone that does not exist
+func handleGetUnknownZone(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusNotFound)
+	w.Write([]byte(`{"errors":[{"code":"AEC_NOT_FOUND","message":"Zone not found"}]}`))
 }
 
 // handleExports implements GET /platform/2/protocols/nfs/exports
