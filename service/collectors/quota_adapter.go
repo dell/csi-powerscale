@@ -23,27 +23,45 @@ import (
 	gopowerscale "github.com/dell/gopowerscale"
 )
 
-// populateZoneCache fetches all access zones from PowerScale and populates the zone cache.
-
-func (a *QuotaAdapter) populateZoneCache(ctx context.Context) error {
+// populateZoneCache fetches all access zones from PowerScale, populates the zone
+// path->name cache (used by getZoneFromPath), and returns the distinct zone names in
+// OneFS list order. The returned name list is the authoritative set of zones to query:
+// unlike the path-keyed cache it does not collapse zones that share a base path (e.g.
+// several zones rooted at "/ifs"), which would otherwise drop every zone but one from
+// the per-zone quota collection.
+func (a *QuotaAdapter) populateZoneCache(ctx context.Context) ([]string, error) {
 	zones, err := a.client.GetIsiZoneList(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to get zone list: %w", err)
+		return nil, fmt.Errorf("failed to get zone list: %w", err)
 	}
 
+	// Rebuild the cache from the current zone-list response instead of merging into
+	// the existing map, so a zone removed from OneFS no longer lingers in the cache.
+	// Because any per-zone quota failure now fails the whole collection (ER FR-8 /
+	// AC-008), a stale/deleted zone would otherwise keep failing GetAllQuotasWithZone
+	// on every cycle, pinning the cluster stale and suppressing all quota metrics
+	// until a process restart.
+	refreshed := make(map[string]string, len(zones.Zones))
+	names := make([]string, 0, len(zones.Zones))
+	seen := make(map[string]struct{}, len(zones.Zones))
 	for _, zone := range zones.Zones {
 		if zone != nil {
-			a.zoneCache[zone.Path] = zone.Name
+			refreshed[zone.Path] = zone.Name
+			if _, dup := seen[zone.Name]; !dup {
+				seen[zone.Name] = struct{}{}
+				names = append(names, zone.Name)
+			}
 		}
 	}
-	return nil
+	a.zoneCache = refreshed
+	return names, nil
 }
 
 // getZoneFromPath determines the access zone for a volume path by matching against zone paths.
 func (a *QuotaAdapter) getZoneFromPath(ctx context.Context, path string) string {
 	// Populate cache if empty
 	if len(a.zoneCache) == 0 {
-		if err := a.populateZoneCache(ctx); err != nil {
+		if _, err := a.populateZoneCache(ctx); err != nil {
 			// Return empty string if zone API fails
 			return ""
 		}
@@ -137,18 +155,81 @@ func (a *QuotaAdapter) fetchAllQuotas(ctx context.Context) ([]QuotaInfo, error) 
 	// Refresh validator cache upfront (fetches all K8s PVs at once)
 	if err := a.validator.RefreshCache(ctx); err != nil {
 		// Log error but continue with path-based validation only
-		csmlog.Warnf("QuotaAdapter: RefreshCache failed, will use path-based validation: %v", err)
+		csmlog.WithContext(ctx).Warnf("QuotaAdapter: RefreshCache failed, will use path-based validation: %v", err)
 	}
 
-	quotas, err := a.client.GetAllQuotas(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("QuotaAdapter: failed to get quotas: %w", err)
+	// Guard against a nil client or API interface to prevent a panic, consistent
+	// with oneFSAPIVersion() in zone_quota.go and access_control_adapter.go.
+	if a.client == nil || a.client.API == nil {
+		return nil, fmt.Errorf("QuotaAdapter: client or API interface is nil")
+	}
+	apiVersion := int(a.client.API.APIVersion())
+	csmlog.WithContext(ctx).Debugf("QuotaAdapter: OneFS API version %d", apiVersion)
+
+	var allQuotas gopowerscale.QuotaList
+	// quotaSourceZone records the access zone whose GetAllQuotasWithZone response returned
+	// each quota (keyed by quota ID). That zone is the authoritative access_zone label: the
+	// quota was retrieved through that zone's endpoint. Deriving the zone from the path
+	// instead (getZoneFromPath) is wrong when zones share a base path, because the
+	// path->name cache keeps only one of them. Empty on the <27 non-zone path.
+	quotaSourceZone := make(map[string]string)
+	// On OneFS >=27, use zone-aware quota collection per zone (flag-independent)
+	if apiVersion >= 27 {
+		// Populate the zone cache and get the distinct zone names to query. The name list
+		// (not the path-keyed cache) is iterated so zones sharing a base path are all
+		// queried rather than collapsed to one.
+		zoneNames, err := a.populateZoneCache(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("QuotaAdapter: failed to populate zone cache: %w", err)
+		}
+
+		// Fetch quotas per zone using v27 zone-aware API.
+		// Track failed zones and return an error for ANY zone failure (not just total
+		// failure) so MetricsRuntime propagates the error and sets the stale gauge even
+		// when only some zones are unavailable (ER FR-12 / AC-008). A partial quota list
+		// silently under-reports capacity utilization for the failed zone(s) without
+		// triggering the staleness alert, which violates the spec requirement.
+		//
+		// A quota ID already attributed to an earlier zone is skipped, which both
+		// deduplicates (a non-quota-aware OneFS returns every quota for any zone query,
+		// ER FR-8.2) and keeps the first-returning zone as the label.
+		var failedZones []string
+		for _, zoneName := range zoneNames {
+			zoneQuotaList, err := a.client.GetAllQuotasWithZone(ctx, zoneName)
+			if err != nil {
+				csmlog.WithContext(ctx).Warnf("QuotaAdapter: failed to get quotas for zone %s: %v", zoneName, err)
+				failedZones = append(failedZones, zoneName)
+				continue
+			}
+			csmlog.WithContext(ctx).Debugf("QuotaAdapter: fetched %d quotas from zone %s", len(zoneQuotaList), zoneName)
+			for _, q := range zoneQuotaList {
+				if q == nil {
+					continue
+				}
+				if _, dup := quotaSourceZone[q.ID]; dup {
+					csmlog.WithContext(ctx).Debugf("QuotaAdapter: quota ID %s already attributed to zone %s, skipping duplicate from zone %s", q.ID, quotaSourceZone[q.ID], zoneName)
+					continue
+				}
+				quotaSourceZone[q.ID] = zoneName
+				allQuotas = append(allQuotas, q)
+			}
+		}
+		if len(failedZones) > 0 {
+			return nil, fmt.Errorf("QuotaAdapter: quota fetch failed for zone(s) %v (%d of %d zone(s) successful)",
+				failedZones, len(zoneNames)-len(failedZones), len(zoneNames))
+		}
+	} else {
+		// OneFS <27: use legacy non-zone API
+		quotaList, err := a.client.GetAllQuotas(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("QuotaAdapter: failed to get quotas: %w", err)
+		}
+		allQuotas = quotaList
+		csmlog.WithContext(ctx).Debugf("QuotaAdapter: fetched %d quotas from PowerScale (non-zone)", len(allQuotas))
 	}
 
-	csmlog.Debugf("QuotaAdapter: fetched %d quotas from PowerScale", len(quotas))
-
-	result := make([]QuotaInfo, 0, len(quotas))
-	for _, q := range quotas {
+	result := make([]QuotaInfo, 0, len(allQuotas))
+	for _, q := range allQuotas {
 		if q == nil {
 			continue
 		}
@@ -156,13 +237,18 @@ func (a *QuotaAdapter) fetchAllQuotas(ctx context.Context) ([]QuotaInfo, error) 
 		// Use hybrid validator: path-based filtering + optional K8s validation
 		isManaged, _ := a.validator.IsDriverManaged(ctx, q.Path)
 		if !isManaged {
-			csmlog.Debugf("QuotaAdapter: quota path %s is not driver-managed, skipping", q.Path)
+			csmlog.WithContext(ctx).Debugf("QuotaAdapter: quota path %s is not driver-managed, skipping", q.Path)
 			continue
 		}
-		csmlog.Debugf("QuotaAdapter: quota path %s is driver-managed, including in results", q.Path)
+		csmlog.WithContext(ctx).Debugf("QuotaAdapter: quota path %s is driver-managed, including in results", q.Path)
 
-		// Determine access zone from actual PowerScale zone configuration
-		accessZone := a.getZoneFromPath(ctx, q.Path)
+		// Prefer the zone whose v27 response returned this quota (authoritative, and
+		// correct when zones share a base path). Fall back to path matching for the
+		// <27 non-zone collection path, where no source zone was recorded.
+		accessZone := quotaSourceZone[q.ID]
+		if accessZone == "" {
+			accessZone = a.getZoneFromPath(ctx, q.Path)
+		}
 
 		result = append(result, QuotaInfo{
 			VolumeID:     q.Path,

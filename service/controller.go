@@ -20,7 +20,9 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -298,6 +300,8 @@ func (s *service) CreateVolume(
 		export                            isi.Export
 		contentSource                     *csi.VolumeContentSource
 		sourceSnapshotID                  string
+		sourceSnapshotZone                string
+		restoreSnapshotID                 string
 		sourceVolumeID                    string
 		snapshotIsiPath                   string
 		isROVolumeFromSnapshot            bool
@@ -328,7 +332,7 @@ func (s *service) CreateVolume(
 
 	if _, ok := params[ClusterNameParam]; ok {
 		if params[ClusterNameParam] == "" {
-			clusterName = s.defaultIsiClusterName
+			clusterName = s.getDefaultIsiClusterName()
 		} else {
 			clusterName = params[ClusterNameParam]
 		}
@@ -568,7 +572,7 @@ func (s *service) CreateVolume(
 			normalizedSnapshotID := snapshot.GetSnapshotId()
 			// parse the input snapshot id and fetch it's components
 			var snapshotSrcClusterName string
-			sourceSnapshotID, snapshotSrcClusterName, _, err = id.ParseNormalizedSnapshotID(ctx, normalizedSnapshotID)
+			sourceSnapshotID, snapshotSrcClusterName, sourceSnapshotZone, err = id.ParseNormalizedSnapshotID(ctx, normalizedSnapshotID)
 			if err != nil {
 				return nil, status.Error(codes.InvalidArgument, GetMessageWithReqID(runID, "failed to parse snapshot ID '%s', error : '%v'", normalizedSnapshotID, err))
 			}
@@ -579,13 +583,31 @@ func (s *service) CreateVolume(
 
 			csmlog.WithContext(ctx).Infof("Creating volume from snapshot ID: '%s'", sourceSnapshotID)
 
-			// Get snapshot path
-			if snapshotSourceVolumeIsiPath, err = isiConfig.isiSvc.GetSnapshotSourceVolumeIsiPath(ctx, sourceSnapshotID); err != nil {
-				return nil, status.Error(codes.NotFound, err.Error())
+			// The zone in the snapshot ID is only a hint, so the restore is validated and performed
+			// in the access zone the snapshot actually belongs to.
+			snapshotSrc, actualZone, err := resolveRestoreSnapshot(ctx, runID, isiConfig, sourceSnapshotID, sourceSnapshotZone)
+			if err != nil {
+				return nil, err
 			}
+			if err = validateRestoreZone(ctx, isiConfig, clusterName, normalizedSnapshotID, actualZone, accessZone); err != nil {
+				return nil, err
+			}
+			if !strings.EqualFold(actualZone, sourceSnapshotZone) {
+				csmlog.WithContext(ctx).WithFields(csmlog.Fields{
+					"event":       "snapshot_id_zone_corrected",
+					"snapshot_id": normalizedSnapshotID,
+					"id_zone":     sourceSnapshotZone,
+					"actual_zone": actualZone,
+				}).Warn("snapshot ID does not carry the snapshot's access zone; restoring from the actual zone")
+			}
+			sourceSnapshotZone = actualZone
+			restoreSnapshotID = id.GetNormalizedSnapshotID(ctx, sourceSnapshotID, clusterName, actualZone)
+
+			// Get snapshot path
+			snapshotSourceVolumeIsiPath = fPath.Dir(snapshotSrc.Path)
 			csmlog.WithContext(ctx).Infof("Snapshot source volume isiPath is '%s' accessZone '%s'", snapshotSourceVolumeIsiPath, accessZone)
 
-			if snapshotIsiPath, err = isiConfig.isiSvc.GetSnapshotIsiPath(ctx, snapshotSourceVolumeIsiPath, sourceSnapshotID, accessZone); err != nil {
+			if snapshotIsiPath, err = snapshotIsiPathForConfig(ctx, isiConfig, snapshotSourceVolumeIsiPath, sourceSnapshotID, snapshotPathZone(isiConfig, sourceSnapshotZone, accessZone)); err != nil {
 				return nil, status.Error(codes.Internal, err.Error())
 			}
 			csmlog.WithContext(ctx).Debugf("The Isilon directory path of snapshot is= '%s'", snapshotIsiPath)
@@ -715,7 +737,7 @@ func (s *service) CreateVolume(
 			return nil, errors.New("unable to create replication volume from snapshot")
 		}
 		path = snapshotIsiPath
-		snapshotSrc, err := isiConfig.isiSvc.GetSnapshot(ctx, sourceSnapshotID)
+		snapshotSrc, err := getSnapshotForConfig(ctx, isiConfig, sourceSnapshotID, sourceSnapshotZone)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get snapshot id '%s', error '%v'", sourceSnapshotID, err)
 		}
@@ -818,9 +840,24 @@ func (s *service) CreateVolume(
 
 		if exportID != 0 {
 			if foundVol || isROVolumeFromSnapshot {
+				// Resolve the zone-scoped quota mode (per-cluster flag x APIVersion).
+				// The idempotency re-check is zone-scoped so a same-path quota in
+				// another zone is not treated as a match (ER FR-3.3, FR-8).
+				//
+				// Gate the unsupported-cell failure on whether a quota operation will
+				// actually run, mirroring the first-create path below. Without this,
+				// a first CreateVolume with QuotaEnabled=false on a zoneAwareQuota=true
+				// pre-9.16 (or proxy) cluster succeeds (no quota op), but a retry hits
+				// this re-check and fails FailedPrecondition — a non-idempotent
+				// divergence (CSI CreateVolume retries must be idempotent).
+				reEntryQuotaEnabled := s.opts.QuotaEnabled || directoryBacked
+				quotaZoneMode, quotaModeErr := s.resolveQuotaZoneMode(isiConfig, isiConfig.isiSvc.oneFSAPIVersion())
+				if reEntryQuotaEnabled && quotaModeErr != nil {
+					return nil, quotaModeErr
+				}
 				if directoryBacked {
 					// Check if quota exists for the directory (query by path, not export description)
-					quota, quotaErr := isiConfig.isiSvc.GetQuotaByPath(ctx, path)
+					quota, quotaErr := isiConfig.isiSvc.GetQuotaByPath(ctx, path, accessZone, quotaZoneMode)
 					if quotaErr == nil && quota != nil {
 						if sizeInBytes != quota.Thresholds.Hard {
 							return nil, status.Errorf(codes.AlreadyExists,
@@ -848,9 +885,9 @@ func (s *service) CreateVolume(
 				} else {
 					// Export-backed: original behavior
 					if s.opts.QuotaEnabled {
-						quota, err := isiConfig.isiSvc.GetVolumeQuota(ctx, req.GetName(), exportID, accessZone)
+						quota, err := isiConfig.isiSvc.GetVolumeQuota(ctx, req.GetName(), exportID, accessZone, quotaZoneMode)
 						if err != nil {
-							return nil, status.Errorf(codes.NotFound, "can't find quota for volume '%s': %s", req.GetName(), err.Error())
+							return nil, quotaOpError(ctx, err, "volume creation", quotaOperationCreate, accessZone, quotaZoneMode)
 						}
 
 						if sizeInBytes != quota.Thresholds.Hard {
@@ -866,6 +903,36 @@ func (s *service) CreateVolume(
 					return nil, status.Error(codes.Internal, err.Error())
 				}
 				exportID = 0
+			}
+		}
+	}
+
+	// ER FR-5.2 / FR-7.1: resolve and validate the zone-scoped quota mode
+	// BEFORE the first array-side mutation (the volume directory below, the
+	// cloned/restored source copy, or the writable snapshot). An unsupported cell
+	// (resolved-true on pre-9.16 or CSM Authorization proxy) or an empty target zone
+	// on the zone-scoped path must fail fast with FailedPrecondition and leave no
+	// orphaned array resources behind. Previously this validation ran only after the
+	// directory/source/writable-snapshot had been created and its early returns
+	// skipped the rollback paths, stranding array resources and causing retries to
+	// hit the unrelated "export may not be ready yet" error. This mirrors the
+	// zone-aware snapshot restore path, which validates via validateRestoreZone
+	// before any mutation.
+	var quotaZoneMode quotaMode
+	if needsQuota || (!foundVol && !isROVolumeFromSnapshot) {
+		// A quota operation runs for directory-backed volumes, when QuotaEnabled is
+		// set, or for writable snapshots (OneFS auto-creates their quota regardless
+		// of QuotaEnabled). Only fail the unsupported cell when a quota op will run,
+		// keeping CreateVolume idempotent with the re-entry re-check above.
+		quotaWillRun := s.opts.QuotaEnabled || directoryBacked || writableFromSnapshot
+		var quotaModeErr error
+		quotaZoneMode, quotaModeErr = s.resolveQuotaZoneMode(isiConfig, isiConfig.isiSvc.oneFSAPIVersion())
+		if quotaWillRun {
+			if quotaModeErr != nil {
+				return nil, quotaModeErr
+			}
+			if err := validateResolvedZone(quotaZoneMode, accessZone); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -960,7 +1027,7 @@ func (s *service) CreateVolume(
 		if directoryBacked {
 			volumeBasePath = sharedExportPath
 		}
-		err = s.createVolumeFromSource(ctx, isiConfig, volumeBasePath, contentSource, req, sizeInBytes, accessZone, writableFromSnapshot)
+		err = s.createVolumeFromSource(ctx, isiConfig, volumeBasePath, restoreContentSource(contentSource, restoreSnapshotID), req, sizeInBytes, accessZone, writableFromSnapshot)
 		if err != nil {
 			// Clear volume since the volume creation is not successful
 			// For writable snapshots, clean up the writable snapshot metadata first before deleting the volume directory.
@@ -985,10 +1052,15 @@ func (s *service) CreateVolume(
 	if needsQuota || (!foundVol && !isROVolumeFromSnapshot && !writableFromSnapshot) {
 		quotaEnabled := s.opts.QuotaEnabled || directoryBacked
 
+		// quotaZoneMode was resolved and validated before the volume directory was
+		// created (ER FR-2.1, FR-5.2); it is reused here so no second resolution is
+		// needed and the unsupported-cell / empty-zone failures already ran fast
+		// before any array mutation.
+
 		const maxQuotaRetries = 3
 		var quotaErr error
 		for attempt := 1; attempt <= maxQuotaRetries; attempt++ {
-			quotaID, quotaErr = isiConfig.isiSvc.CreateQuota(ctx, path, volumeName, softLimit, advisoryLimit, softGracePrd, sizeInBytes, quotaEnabled)
+			quotaID, quotaErr = isiConfig.isiSvc.CreateQuota(ctx, path, volumeName, softLimit, advisoryLimit, softGracePrd, sizeInBytes, quotaEnabled, accessZone, quotaZoneMode)
 			if quotaErr == nil {
 				csmlog.WithContext(ctx).Debugf("quota created successfully for '%s' on attempt %d", volumeName, attempt)
 				break
@@ -1038,7 +1110,21 @@ func (s *service) CreateVolume(
 		// OneFS creates quotas for writable snapshots automatically, so we must track the quota ID
 		// even when QuotaEnabled=false to ensure proper cleanup.
 		csmlog.WithContext(ctx).Infof("Querying auto-created quota for writable snapshot volume '%s' at path '%s'", volumeName, path)
-		quota, err := isiConfig.isiSvc.client.GetQuotaWithPath(ctx, path)
+		// Zone-scope the writable-snapshot quota read/update per the matrix (ER FR-3.3):
+		// on the zone-scoped path use the v27 zone-aware lookup so a same-path quota in
+		// another zone is not matched; otherwise preserve existing non-zone behavior.
+		// quotaZoneMode was resolved and validated (incl. the unsupported-cell and
+		// Case 4-empty guards) before the writable snapshot was created above, so no
+		// re-resolution is needed here and no orphaned writable snapshot is left when
+		// the configuration is unsupported (ER FR-4, FR-5).
+		wsQuotaMode := quotaZoneMode
+		var quota isi.Quota
+		var err error
+		if wsQuotaMode.usesV27() {
+			quota, err = isiConfig.isiSvc.client.GetQuotaWithPathAndZone(ctx, path, wireZone(wsQuotaMode, accessZone))
+		} else {
+			quota, err = isiConfig.isiSvc.client.GetQuotaWithPath(ctx, path)
+		}
 		if err != nil {
 			csmlog.WithContext(ctx).Errorf("Failed to retrieve auto-created quota for writable snapshot '%s': %v", volumeName, err)
 			// Rollback: clean up the writable snapshot metadata first before deleting the volume directory.
@@ -1057,7 +1143,7 @@ func (s *service) CreateVolume(
 		}
 		quotaID = quota.ID
 		csmlog.WithContext(ctx).Infof("Retrieved auto-created quota ID '%s' for writable snapshot volume '%s'", quotaID, volumeName)
-		if err = isiConfig.isiSvc.UpdateQuotaSize(ctx, quota.ID, sizeInBytes, 0, 0, 0); err != nil {
+		if err = isiConfig.isiSvc.UpdateQuotaSize(ctx, quota.ID, sizeInBytes, 0, 0, 0, accessZone, wsQuotaMode); err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
 	}
@@ -1149,8 +1235,15 @@ func (s *service) CreateVolume(
 				csmlog.WithContext(ctx).Infof("Begin to retry '%d' time(s), for export id '%d' and path '%s'\n", i+1, exportID, path)
 			}
 		} else {
-			// clear quota and delete volume since the export cannot be created
-			if err := isiConfig.isiSvc.ClearQuotaByID(ctx, quotaID); err != nil {
+			// clear quota and delete volume since the export cannot be created.
+			// Use resolveQuotaZoneMode (not resolveQuotaMode) so the true+<27 unsupported
+			// cell is handled consistently: skip the rollback with a warning rather than
+			// silently downgrading to a v1 non-zone delete, which would be a maintenance
+			// hazard if a future reorder made the creation guard fire after this path.
+			rollbackMode, rollbackModeErr := s.resolveQuotaZoneMode(isiConfig, isiConfig.isiSvc.oneFSAPIVersion())
+			if rollbackModeErr != nil {
+				csmlog.WithContext(ctx).Warnf("quota rollback: zone mode unavailable (%v), skipping clear for quota '%s'", rollbackModeErr, quotaID)
+			} else if err := isiConfig.isiSvc.ClearQuotaByID(ctx, quotaID, accessZone, rollbackMode); err != nil {
 				csmlog.WithContext(ctx).Infof("Clear Quota returned error '%s'", err)
 			}
 			// For writable snapshots, clean up the writable snapshot metadata first before deleting the volume directory.
@@ -1174,22 +1267,394 @@ func (s *service) CreateVolume(
 }
 
 // Define function types for external function calls
-var getSnapshotFunc = func(isiConfig *IsilonClusterConfig) func(ctx context.Context, snapshotID string) (isi.Snapshot, error) {
-	return isiConfig.isiSvc.GetSnapshot
+var getSnapshotFunc = func(isiConfig *IsilonClusterConfig, accessZone string) func(ctx context.Context, snapshotID string) (isi.Snapshot, error) {
+	return func(ctx context.Context, snapshotID string) (isi.Snapshot, error) {
+		return getSnapshotForConfig(ctx, isiConfig, snapshotID, accessZone)
+	}
+}
+
+// snapshotChannelMode resolves whether to use v27 and what zone parameter to send:
+// Gated on PAPI version (PAPI v27 == OneFS 9.16+):
+//
+// PAPI < 27 (OneFS < 9.16):
+//
+//	zoneAwareSnapshot=false -> v1
+//	zoneAwareSnapshot=true  -> error (FailedPrecondition)
+//
+// PAPI >= 27 (OneFS >= 9.16):
+//
+//	zoneAwareSnapshot=false -> v27 without zone in query
+//	zoneAwareSnapshot=true  -> v27 with zone in query
+func (c *IsilonClusterConfig) snapshotChannelMode(targetZone string) (useV27SnapshotAPI bool, queryZone string, err error) {
+	v := c.papiVersion()
+	supportsV27 := v >= papiZoneAwareSnapshotVersion
+	if c.zoneAwareSnapshotEnabled() {
+		if !supportsV27 {
+			return false, "", status.Errorf(codes.FailedPrecondition,
+				"zone-aware snapshots require OneFS 9.16 or later (PAPI v27); cluster '%s' reports PAPI v%d", c.ClusterName, v)
+		}
+		return true, targetZone, nil
+	}
+	return supportsV27, "", nil
+}
+
+// snapshotChannelName returns the PAPI snapshot channel name used for logging.
+func snapshotChannelName(useV27SnapshotAPI bool) string {
+	if useV27SnapshotAPI {
+		return "v27"
+	}
+	return "v1"
+}
+
+// logSnapshotChannel records which snapshot channel and zone an operation uses.
+func logSnapshotChannel(ctx context.Context, operation string, isiConfig *IsilonClusterConfig, accessZone string, useV27SnapshotAPI bool) {
+	csmlog.WithContext(ctx).WithFields(csmlog.Fields{
+		"snapshotChannel": snapshotChannelName(useV27SnapshotAPI),
+		"cluster":         isiConfig.ClusterName,
+		"accessZone":      accessZone,
+	}).Debugf("%s: snapshot channel selected", operation)
+}
+
+// zoneAwareSnapshotEnabled reports whether snapshot operations for this cluster use
+// the OneFS PAPI v27 zone-aware snapshot endpoints.
+func (c *IsilonClusterConfig) zoneAwareSnapshotEnabled() bool {
+	return c.ZoneAwareSnapshot != nil && *c.ZoneAwareSnapshot
+}
+
+// snapshotZoneForConfig returns the zone encoded in a snapshot ID, falling back to the
+// cluster access zone for legacy snapshot IDs that do not carry one.
+func snapshotZoneForConfig(isiConfig *IsilonClusterConfig, snapshotZone string) string {
+	if snapshotZone != "" || isiConfig == nil {
+		return snapshotZone
+	}
+	return isiConfig.AccessZone
+}
+
+// getSnapshotForConfig looks up a snapshot by ID or name through the cluster's snapshot channel.
+func getSnapshotForConfig(ctx context.Context, isiConfig *IsilonClusterConfig, identity, accessZone string) (isi.Snapshot, error) {
+	useV27SnapshotAPI, queryZone, err := isiConfig.snapshotChannelMode(accessZone)
+	if err != nil {
+		return nil, err
+	}
+	logSnapshotChannel(ctx, "GetSnapshot", isiConfig, accessZone, useV27SnapshotAPI)
+	if useV27SnapshotAPI {
+		snapshot, err := isiConfig.isiSvc.GetSnapshotWithZone(ctx, identity, queryZone)
+		return snapshot, zoneAccessDeniedError(err, isiConfig.ClusterName, queryZone)
+	}
+	return isiConfig.isiSvc.GetSnapshot(ctx, identity)
+}
+
+// createSnapshotForConfig creates a snapshot through the cluster's snapshot channel.
+func createSnapshotForConfig(ctx context.Context, isiConfig *IsilonClusterConfig, path, snapshotName, accessZone string) (isi.Snapshot, error) {
+	useV27SnapshotAPI, queryZone, err := isiConfig.snapshotChannelMode(accessZone)
+	if err != nil {
+		return nil, err
+	}
+	logSnapshotChannel(ctx, "CreateSnapshot", isiConfig, accessZone, useV27SnapshotAPI)
+	if useV27SnapshotAPI {
+		snapshot, err := isiConfig.isiSvc.CreateSnapshotWithZone(ctx, path, snapshotName, queryZone)
+		return snapshot, zoneAccessDeniedError(err, isiConfig.ClusterName, queryZone)
+	}
+	return isiConfig.isiSvc.CreateSnapshot(ctx, path, snapshotName)
+}
+
+// deleteSnapshotForConfig deletes a snapshot through the cluster's snapshot channel.
+func deleteSnapshotForConfig(ctx context.Context, isiConfig *IsilonClusterConfig, snapshotID int64, accessZone string) error {
+	useV27SnapshotAPI, queryZone, err := isiConfig.snapshotChannelMode(accessZone)
+	if err != nil {
+		return err
+	}
+	logSnapshotChannel(ctx, "DeleteSnapshot", isiConfig, accessZone, useV27SnapshotAPI)
+	if useV27SnapshotAPI {
+		err := isiConfig.isiSvc.DeleteSnapshotWithZone(ctx, strconv.FormatInt(snapshotID, 10), queryZone)
+		return zoneAccessDeniedError(err, isiConfig.ClusterName, queryZone)
+	}
+	return isiConfig.isiSvc.DeleteSnapshot(ctx, snapshotID, "")
+}
+
+// zoneAccessDeniedError converts OneFS's rejection of a non-System identity addressing an access
+// zone other than its own into FailedPrecondition with a configuration hint. The OneFS message is
+// kept so callers can still recognize the error. Other errors are returned unchanged.
+func zoneAccessDeniedError(err error, clusterName, zone string) error {
+	if !isZoneChangeDeniedError(err) {
+		return err
+	}
+	return status.Errorf(codes.FailedPrecondition,
+		"the identity configured for cluster '%s' cannot access access zone '%s' (%s); a non-System identity can only manage snapshots in its own access zone, so set accessZone in the secret to that zone",
+		clusterName, zone, err.Error())
+}
+
+// isSnapshotNotFoundError reports whether OneFS reported the snapshot as not found.
+func isSnapshotNotFoundError(err error) bool {
+	var jsonErr *isiApi.JSONError
+	if errors.As(err, &jsonErr) {
+		return jsonErr.StatusCode == http.StatusNotFound
+	}
+	return err != nil && strings.Contains(err.Error(), "not found")
+}
+
+// isZoneChangeDeniedError reports whether OneFS rejected a request because a non-System
+// identity addressed an access zone other than its own.
+func isZoneChangeDeniedError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "Cannot change access zones")
+}
+
+// locateSnapshotInOtherZones searches the cluster's access zones, except queriedZone, for a
+// snapshot that a PAPI v27 lookup reported as not found. OneFS returns 404 for a snapshot that
+// belongs to a different snapshot-zone-aware access zone, on both v1 and v27, so a 404 alone
+// does not prove that the snapshot is gone. It returns the snapshot and its zone when found,
+// no snapshot when no zone visible to the configured identity has it, and an error when the
+// zones cannot be checked.
+func locateSnapshotInOtherZones(ctx context.Context, isiConfig *IsilonClusterConfig, snapshotID, queriedZone string) (isi.Snapshot, string, error) {
+	zones := isiConfig.zonePaths.entries()
+	if len(zones) == 0 && isiConfig.zonePaths != nil {
+		refreshZonePaths(ctx, isiConfig)
+		zones = isiConfig.zonePaths.entries()
+	}
+	if len(zones) == 0 {
+		return nil, "", fmt.Errorf("access zone list for cluster '%s' is unavailable", isiConfig.ClusterName)
+	}
+
+	names := make([]string, 0, len(zones))
+	for name := range zones {
+		if !strings.EqualFold(name, queriedZone) {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+
+	for _, zone := range names {
+		snapshot, err := isiConfig.isiSvc.client.GetIsiSnapshotWithZone(ctx, snapshotID, zone)
+		switch {
+		case err == nil && snapshot != nil:
+			return snapshot, zone, nil
+		case err == nil, isSnapshotNotFoundError(err), isZoneChangeDeniedError(err):
+			continue
+		default:
+			return nil, "", fmt.Errorf("failed to check access zone '%s' for snapshot '%s': %w", zone, snapshotID, err)
+		}
+	}
+	return nil, "", nil
+}
+
+// resolveSnapshotInOtherZones decides whether a snapshot that a lookup in snapshotZone did not find
+// exists elsewhere on the cluster; action ("deleted" or "restored") names the operation in errors.
+// Below PAPI v27 no zone filters snapshot lookups, so not found means the snapshot does not exist.
+// On PAPI v27 the other access zones are checked, because OneFS hides a snapshot in another
+// zone-aware zone:
+//
+//	zoneAwareSnapshot=true  -> the snapshot is returned with its actual zone, for use there
+//	zoneAwareSnapshot=false -> FailedPrecondition, because the snapshot can only be managed in its zone
+func resolveSnapshotInOtherZones(ctx context.Context, runID string, isiConfig *IsilonClusterConfig, snapshotID, snapshotZone, action string) (isi.Snapshot, string, error) {
+	if isiConfig.papiVersion() < papiZoneAwareSnapshotVersion {
+		return nil, "", nil
+	}
+	queriedZone := snapshotZone
+	if !isiConfig.zoneAwareSnapshotEnabled() {
+		queriedZone = papiAuthZone
+	}
+	snapshot, foundZone, err := locateSnapshotInOtherZones(ctx, isiConfig, snapshotID, queriedZone)
+	if err != nil {
+		return nil, "", status.Errorf(codes.Unavailable, " ReqID=%s cannot check the other access zones for snapshot '%s' before it is %s: %v", runID, snapshotID, action, err)
+	}
+	if snapshot == nil {
+		return nil, "", nil
+	}
+
+	fields := csmlog.Fields{
+		"event":          "snapshot_found_in_other_zone",
+		"snapshot_id":    snapshotID,
+		"cluster":        isiConfig.ClusterName,
+		"requested_zone": snapshotZone,
+		"actual_zone":    foundZone,
+	}
+	if !isiConfig.zoneAwareSnapshotEnabled() {
+		csmlog.WithContext(ctx).WithFields(fields).Warn("snapshot belongs to a snapshot-zone-aware access zone while zoneAwareSnapshot is disabled")
+		return nil, "", status.Errorf(codes.FailedPrecondition,
+			" ReqID=%s snapshot '%s' belongs to snapshot-zone-aware access zone '%s' on cluster '%s' and cannot be %s with zoneAwareSnapshot=false; set zoneAwareSnapshot: true for this cluster in the secret",
+			runID, snapshotID, foundZone, isiConfig.ClusterName, action)
+	}
+	csmlog.WithContext(ctx).WithFields(fields).Warn("snapshot ID carries a different access zone; using the snapshot's actual zone")
+	return snapshot, foundZone, nil
+}
+
+// resolveRestoreSnapshot looks up the source snapshot of a restore and returns the access zone it
+// actually belongs to. The zone in the snapshot ID is only a hint: IDs listed by older driver
+// versions carry the driver's default zone instead of the snapshot's zone. A snapshot found in the
+// ID's zone is attributed from its path (longest matching cached zone base path); a snapshot that
+// the PAPI v27 lookup cannot see in the ID's zone is searched for in the other zones. Without a
+// zone cache the zone from the ID, or the cluster access zone for IDs without one, is kept.
+func resolveRestoreSnapshot(ctx context.Context, runID string, isiConfig *IsilonClusterConfig, snapshotID, idZone string) (isi.Snapshot, string, error) {
+	lookupZone := snapshotZoneForConfig(isiConfig, idZone)
+	snapshot, err := getSnapshotForConfig(ctx, isiConfig, snapshotID, lookupZone)
+	if err != nil {
+		lookupErr := mapSnapshotLookupError(runID, fmt.Errorf("failed to get snapshot id '%s', error '%w'", snapshotID, err))
+		if !isZoneChangeDeniedError(err) && !isSnapshotNotFoundError(err) {
+			return nil, "", lookupErr
+		}
+		found, foundZone, findErr := resolveSnapshotInOtherZones(ctx, runID, isiConfig, snapshotID, lookupZone, "restored")
+		if findErr != nil {
+			return nil, "", findErr
+		}
+		if found == nil {
+			return nil, "", lookupErr
+		}
+		return found, foundZone, nil
+	}
+
+	zone, zonePath, ok := isiConfig.resolveZoneFromPath(snapshot.Path)
+	if !ok {
+		return snapshot, lookupZone, nil
+	}
+	// Zones may share a base path; the zone that was queried wins a tie.
+	for name, base := range isiConfig.zonePaths.entries() {
+		if strings.EqualFold(name, lookupZone) && filepath.Clean(base) == filepath.Clean(zonePath) {
+			return snapshot, name, nil
+		}
+	}
+	return snapshot, zone, nil
+}
+
+// restoreContentSource returns the content source a restore copies from: a snapshot source carrying
+// restoreSnapshotID, the snapshot ID with the resolved access zone, so the restore helpers use the
+// snapshot's actual zone rather than the zone in the request. Other sources are returned unchanged.
+func restoreContentSource(contentSource *csi.VolumeContentSource, restoreSnapshotID string) *csi.VolumeContentSource {
+	if restoreSnapshotID == "" || contentSource.GetSnapshot() == nil {
+		return contentSource
+	}
+	return &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{
+		Snapshot: &csi.VolumeContentSource_SnapshotSource{SnapshotId: restoreSnapshotID},
+	}}
+}
+
+// validateRestoreZone checks that the access zone the snapshot belongs to (as resolved by
+// resolveRestoreSnapshot) exists on the cluster and matches the target volume's access zone.
+// An empty snapshot zone is not validated.
+func validateRestoreZone(ctx context.Context, isiConfig *IsilonClusterConfig, clusterName, normalizedSnapshotID, snapshotZone, targetZone string) error {
+	if snapshotZone == "" {
+		return nil
+	}
+	if !strings.EqualFold(snapshotZone, targetZone) {
+		csmlog.WithContext(ctx).WithFields(csmlog.Fields{
+			"event":         "cross_zone_restore_rejected",
+			"snapshot_zone": snapshotZone,
+			"target_zone":   targetZone,
+			"snapshot_id":   normalizedSnapshotID,
+		}).Info("cross-zone restore rejected")
+		return status.Errorf(codes.InvalidArgument,
+			"zone mismatch: snapshot '%s' is in zone '%s' but target volume StorageClass specifies zone '%s'. "+
+				"Cross-zone restore is not supported. No System-zone fallback was attempted.",
+			normalizedSnapshotID, snapshotZone, targetZone)
+	}
+	if err := validateSnapshotZoneExists(ctx, isiConfig, clusterName, snapshotZone); err != nil {
+		return err
+	}
+	return nil
+}
+
+// validateSnapshotZoneExists confirms that an access zone parsed from a snapshot ID exists
+// on the cluster. The zone path cache is checked first; an uncached zone is confirmed with
+// PowerScale so a zone created after the last configuration load is not rejected.
+func validateSnapshotZoneExists(ctx context.Context, isiConfig *IsilonClusterConfig, clusterName, zoneName string) error {
+	for cached := range isiConfig.zonePaths.entries() {
+		if strings.EqualFold(cached, zoneName) {
+			return nil
+		}
+	}
+	zone, err := isiConfig.isiSvc.GetZoneByName(ctx, zoneName)
+	var jsonErr *isiApi.JSONError
+	if err == nil && zone != nil {
+		return nil
+	}
+	if err == nil || (errors.As(err, &jsonErr) && jsonErr.StatusCode == http.StatusNotFound) {
+		return status.Errorf(codes.InvalidArgument, "access zone '%s' from snapshot ID does not exist on cluster '%s'", zoneName, clusterName)
+	}
+	// For tenant-scoped credentials that cannot query /platform/1/zones, if the zone
+	// matches the cluster's configured AccessZone and OneFS rejects the query for being
+	// non-System, accept it rather than failing with an Internal error.
+	if strings.EqualFold(zoneName, isiConfig.AccessZone) && strings.Contains(err.Error(), "Cannot change access zones") {
+		return nil
+	}
+	return status.Errorf(codes.Internal, "failed to validate access zone '%s' from snapshot ID on cluster '%s': %v", zoneName, clusterName, err)
+}
+
+// snapshotIsiPathForConfig returns the snapshot directory path through the selected channel.
+func snapshotIsiPathForConfig(ctx context.Context, isiConfig *IsilonClusterConfig, isiPath, snapshotID, accessZone string) (string, error) {
+	effectiveZone := snapshotZoneForConfig(isiConfig, accessZone)
+	useV27SnapshotAPI, queryZone, err := isiConfig.snapshotChannelMode(effectiveZone)
+	if err != nil {
+		return "", err
+	}
+	logSnapshotChannel(ctx, "GetSnapshotIsiPath", isiConfig, effectiveZone, useV27SnapshotAPI)
+	if useV27SnapshotAPI {
+		return isiConfig.isiSvc.GetSnapshotIsiPathWithZone(ctx, isiPath, snapshotID, queryZone, effectiveZone)
+	}
+	return isiConfig.isiSvc.GetSnapshotIsiPath(ctx, isiPath, snapshotID, effectiveZone)
+}
+
+// snapshotPathZone selects the zone used by path, size, and copy lookups.
+func snapshotPathZone(isiConfig *IsilonClusterConfig, snapshotZone, legacyZone string) string {
+	if legacyZone == "" {
+		return snapshotZone
+	}
+	if isiConfig != nil && isiConfig.zoneAwareSnapshotEnabled() {
+		return snapshotZone
+	}
+	return legacyZone
+}
+
+// snapshotSourceVolumeIsiPathForConfig returns the parent directory of the snapshot's
+// source volume, looking the snapshot up through the cluster's snapshot channel.
+func snapshotSourceVolumeIsiPathForConfig(ctx context.Context, isiConfig *IsilonClusterConfig, snapshotID, accessZone string) (string, error) {
+	effectiveZone := snapshotZoneForConfig(isiConfig, accessZone)
+	useV27SnapshotAPI, queryZone, err := isiConfig.snapshotChannelMode(effectiveZone)
+	if err != nil {
+		return "", err
+	}
+	if !useV27SnapshotAPI {
+		return isiConfig.isiSvc.GetSnapshotSourceVolumeIsiPath(ctx, snapshotID)
+	}
+	snapshot, err := isiConfig.isiSvc.GetSnapshotWithZone(ctx, snapshotID, queryZone)
+	if err != nil {
+		return "", fmt.Errorf("failed to get snapshot id '%s', error '%w'", snapshotID, err)
+	}
+	return fPath.Dir(snapshot.Path), nil
 }
 
 var getSnapshotSizeFunc = func(isiConfig *IsilonClusterConfig) func(ctx context.Context, volumePath, snapshotName, accessZone string) int64 {
-	return isiConfig.isiSvc.GetSnapshotSize
+	return func(ctx context.Context, volumePath, snapshotName, accessZone string) int64 {
+		effectiveZone := snapshotZoneForConfig(isiConfig, accessZone)
+		useV27SnapshotAPI, queryZone, err := isiConfig.snapshotChannelMode(effectiveZone)
+		if err != nil {
+			csmlog.WithContext(ctx).Errorf("failed to determine snapshot channel mode: %v", err)
+			return 0
+		}
+		logSnapshotChannel(ctx, "GetSnapshotSize", isiConfig, effectiveZone, useV27SnapshotAPI)
+		if useV27SnapshotAPI {
+			return isiConfig.isiSvc.GetSnapshotSizeWithZone(ctx, volumePath, snapshotName, queryZone, effectiveZone)
+		}
+		return isiConfig.isiSvc.GetSnapshotSize(ctx, volumePath, snapshotName, effectiveZone)
+	}
 }
 
 var copySnapshotFunc = func(isiConfig *IsilonClusterConfig) func(ctx context.Context, dstPath string, srcPath string, snapshotID int64, dstName string, accessZone string) (isi.Volume, error) {
-	return isiConfig.isiSvc.CopySnapshot
+	return func(ctx context.Context, dstPath string, srcPath string, snapshotID int64, dstName string, accessZone string) (isi.Volume, error) {
+		effectiveZone := snapshotZoneForConfig(isiConfig, accessZone)
+		useV27SnapshotAPI, queryZone, err := isiConfig.snapshotChannelMode(effectiveZone)
+		if err != nil {
+			return nil, err
+		}
+		logSnapshotChannel(ctx, "CopySnapshot", isiConfig, effectiveZone, useV27SnapshotAPI)
+		if useV27SnapshotAPI {
+			return isiConfig.isiSvc.CopySnapshotWithZone(ctx, dstPath, srcPath, snapshotID, dstName, queryZone, effectiveZone)
+		}
+		return isiConfig.isiSvc.CopySnapshot(ctx, dstPath, srcPath, snapshotID, dstName, effectiveZone)
+	}
 }
 
 func (s *service) createVolumeFromSnapshot(ctx context.Context, isiConfig *IsilonClusterConfig,
 	isiPath, normalizedSnapshotID, dstVolumeName string, sizeInBytes int64, accessZone string,
 ) error {
-	getSnapshot := getSnapshotFunc(isiConfig)
 	getSnapshotSize := getSnapshotSizeFunc(isiConfig)
 	copySnapshot := copySnapshotFunc(isiConfig)
 
@@ -1197,10 +1662,12 @@ func (s *service) createVolumeFromSnapshot(ctx context.Context, isiConfig *Isilo
 	var err error
 
 	// parse the input snapshot id and fetch it's components
-	srcSnapshotID, _, _, err := id.ParseNormalizedSnapshotID(ctx, normalizedSnapshotID)
+	srcSnapshotID, _, srcSnapshotZone, err := id.ParseNormalizedSnapshotID(ctx, normalizedSnapshotID)
 	if err != nil {
 		return err
 	}
+	snapshotZone := snapshotZoneForConfig(isiConfig, srcSnapshotZone)
+	getSnapshot := getSnapshotFunc(isiConfig, snapshotZone)
 
 	if snapshotSrc, err = getSnapshot(ctx, srcSnapshotID); err != nil {
 		return fmt.Errorf("failed to get snapshot id '%s', error '%v'", srcSnapshotID, err)
@@ -1208,11 +1675,11 @@ func (s *service) createVolumeFromSnapshot(ctx context.Context, isiConfig *Isilo
 
 	// check source snapshot size
 	snapshotSourceVolumeIsiPath := fPath.Dir(snapshotSrc.Path)
-	size := getSnapshotSize(ctx, snapshotSourceVolumeIsiPath, snapshotSrc.Name, accessZone)
+	size := getSnapshotSize(ctx, snapshotSourceVolumeIsiPath, snapshotSrc.Name, snapshotPathZone(isiConfig, snapshotZone, accessZone))
 	if size > sizeInBytes {
 		return fmt.Errorf("specified size '%d' is smaller than source snapshot size '%d'", sizeInBytes, size)
 	}
-	if _, err = copySnapshot(ctx, isiPath, snapshotSourceVolumeIsiPath, snapshotSrc.ID, dstVolumeName, accessZone); err != nil {
+	if _, err = copySnapshot(ctx, isiPath, snapshotSourceVolumeIsiPath, snapshotSrc.ID, dstVolumeName, snapshotPathZone(isiConfig, snapshotZone, accessZone)); err != nil {
 		return status.Errorf(codes.Internal, "failed to copy snapshot id '%s', error '%s'", srcSnapshotID, err.Error())
 	}
 
@@ -1238,7 +1705,6 @@ var getWritableSnapshotFunc = func(isiConfig *IsilonClusterConfig) func(ctx cont
 func (s *service) createVolumeFromWritableSnapshot(ctx context.Context, isiConfig *IsilonClusterConfig,
 	isiPath, normalizedSnapshotID, dstVolumeName string, sizeInBytes int64, accessZone string,
 ) error {
-	getSnapshot := getSnapshotFunc(isiConfig)
 	getSnapshotSize := getSnapshotSizeFunc(isiConfig)
 	createWritableSnapshot := createWritableSnapshotFunc(isiConfig)
 	getWritableSnapshot := getWritableSnapshotFunc(isiConfig)
@@ -1247,10 +1713,12 @@ func (s *service) createVolumeFromWritableSnapshot(ctx context.Context, isiConfi
 	var err error
 
 	// parse the input snapshot id and fetch it's components
-	srcSnapshotID, _, _, err := id.ParseNormalizedSnapshotID(ctx, normalizedSnapshotID)
+	srcSnapshotID, _, srcSnapshotZone, err := id.ParseNormalizedSnapshotID(ctx, normalizedSnapshotID)
 	if err != nil {
 		return err
 	}
+	snapshotZone := snapshotZoneForConfig(isiConfig, srcSnapshotZone)
+	getSnapshot := getSnapshotFunc(isiConfig, snapshotZone)
 
 	csmlog.WithContext(ctx).WithFields(csmlog.Fields{
 		"volume_source_type": "writable-snapshot",
@@ -1263,7 +1731,7 @@ func (s *service) createVolumeFromWritableSnapshot(ctx context.Context, isiConfi
 
 	// check source snapshot size
 	snapshotSourceVolumeIsiPath := path.Dir(snapshotSrc.Path)
-	size := getSnapshotSize(ctx, snapshotSourceVolumeIsiPath, snapshotSrc.Name, accessZone)
+	size := getSnapshotSize(ctx, snapshotSourceVolumeIsiPath, snapshotSrc.Name, snapshotPathZone(isiConfig, snapshotZone, accessZone))
 	if size > sizeInBytes {
 		return status.Errorf(codes.InvalidArgument, "specified size '%d' is smaller than source snapshot size '%d'", sizeInBytes, size)
 	}
@@ -1527,6 +1995,18 @@ func (s *service) getCSIVolume(ctx context.Context, exportID int, volName, path,
 	return vi
 }
 
+// deleteVolumeArtifacts removes the volume directory before its export. Keeping the
+// export until the directory removal succeeds makes DeleteVolume retry-safe: a failed
+// directory delete returns an error while the export remains discoverable for the next
+// attempt, instead of a successful retry treating a missing export as already deleted
+// and orphaning the directory.
+func deleteVolumeArtifacts(removeDirectory, removeExport func() error) error {
+	if err := removeDirectory(); err != nil {
+		return err
+	}
+	return removeExport()
+}
+
 func (s *service) DeleteVolume(
 	ctx context.Context,
 	req *csi.DeleteVolumeRequest) (
@@ -1566,7 +2046,8 @@ func (s *service) DeleteVolume(
 	// parse the input volume id and fetch it's components
 	volName, exportID, accessZone, clusterName, err := id.ParseNormalizedVolumeID(ctx, req.GetVolumeId())
 	if err != nil {
-		return nil, status.Error(codes.NotFound, err.Error())
+		logInvalidVolumeHandle(ctx, "delete_volume", req.GetVolumeId(), err)
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
 	isiConfig, err := s.getIsilonConfig(ctx, &clusterName)
@@ -1593,12 +2074,24 @@ func (s *service) DeleteVolume(
 	if err != nil {
 		if jsonError, ok := err.(*isiApi.JSONError); ok {
 			if jsonError.StatusCode == 404 {
-				// export not found means the volume doesn't exist
+				// A previous delete may have removed the export and failed before
+				// removing the directory. Recover that partial cleanup on retry rather
+				// than treating the missing export as a complete delete.
+				_, _, _, _, provisioningMode, parseErr := id.ParseVolumeIDWithMode(ctx, req.GetVolumeId())
+				if parseErr == nil && provisioningMode != id.ProvisioningModeDirectory {
+					orphanPath := isilonfs.GetPathForVolume(isiConfig.IsiPath, volName)
+					if isVolumeExistentFunc(isiConfig)(ctx, isiConfig.IsiPath, "", volName) {
+						csmlog.WithContext(ctx).Warnf("export ID %d is absent; removing orphaned volume directory '%s' during retry", exportID, orphanPath)
+						if deleteErr := deleteVolumeFunc(isiConfig)(ctx, isiConfig.IsiPath, volName); deleteErr != nil {
+							return nil, deleteErr
+						}
+					}
+				}
 				return &csi.DeleteVolumeResponse{}, nil
 			}
-			return nil, err
+			return nil, exportLookupError(err, exportID, accessZone)
 		}
-		return nil, err
+		return nil, exportLookupError(err, exportID, accessZone)
 	} else if export == nil {
 		// in case it occurs the case that export is nil and error is also nil
 		return &csi.DeleteVolumeResponse{}, nil
@@ -1624,10 +2117,7 @@ func (s *service) DeleteVolume(
 
 	detectionMethod := "volumeID"
 	if parseErr != nil || provisioningMode == "" {
-		// Fallback: For directory-backed volumes, the export path is the shared export (parent directory)
-		// For export-backed volumes, the export path contains the volume name as the last component
-		expectedVolumePath := isilonfs.GetPathForVolume(isiPath, volName)
-		directoryBacked = (exportPath != expectedVolumePath)
+		directoryBacked = isDirectoryBackedExport(exportPath, volName)
 		detectionMethod = "pathComparison"
 		if parseErr != nil {
 			csmlog.WithContext(ctx).Debugf("Failed to parse volume ID with mode: %v, using path-based detection", parseErr)
@@ -1647,16 +2137,29 @@ func (s *service) DeleteVolume(
 	// k8s might have made the same DeleteVolume call in quick succession and the volume was already deleted in the first run
 	csmlog.WithContext(ctx).Debugf("controller begins to delete volume, name '%s', quotaEnabled '%t', directoryBacked '%t'", volName, quotaEnabled, directoryBacked)
 
+	// Resolve the zone-scoped quota mode for the delete path (per-cluster flag x
+	// APIVersion). The unsupported true+<27 cell is rejected before any SDK call.
+	quotaZoneMode, quotaModeErr := s.resolveQuotaZoneMode(isiConfig, isiConfig.isiSvc.oneFSAPIVersion())
+	if quotaModeErr != nil {
+		return nil, quotaModeErr
+	}
+	// Case 4-empty guard: reject before any SDK call when the target zone is missing
+	// on the zone-scoped path (ER FR-5). An empty zone token in the volume ID is a
+	// configuration error, not an idempotency case, so we fail fast here.
+	if err := validateResolvedZone(quotaZoneMode, accessZone); err != nil {
+		return nil, err
+	}
+
 	// Delete quota: directory-backed uses path-based lookup, export-backed uses export description
 	if directoryBacked {
 		// For directory-backed volumes, the quota is on the subdirectory, not the shared export
 		volumePath := isilonfs.GetPathForVolume(exportPath, volName)
 		csmlog.WithContext(ctx).Debugf("attempting to delete quota for directory-backed volume at path '%s'", volumePath)
 
-		quota, quotaErr := isiConfig.isiSvc.GetQuotaByPath(ctx, volumePath)
+		quota, quotaErr := isiConfig.isiSvc.GetQuotaByPath(ctx, volumePath, accessZone, quotaZoneMode)
 		if quotaErr == nil && quota != nil {
 			csmlog.WithContext(ctx).Debugf("found quota ID '%s' for path '%s', deleting", quota.ID, volumePath)
-			if err := isiConfig.isiSvc.ClearQuotaByID(ctx, quota.ID); err != nil {
+			if err := isiConfig.isiSvc.ClearQuotaByID(ctx, quota.ID, accessZone, quotaZoneMode); err != nil {
 				jsonError, ok := err.(*isiApi.JSONError)
 				if !ok || jsonError.StatusCode != 404 {
 					return nil, fmt.Errorf("failed to clear quota '%s' for directory-backed volume '%s': %v", quota.ID, volName, err)
@@ -1670,54 +2173,19 @@ func (s *service) DeleteVolume(
 			csmlog.WithContext(ctx).Debugf("no quota set on directory-backed volume '%s', skip quota deletion", volName)
 		}
 	} else {
-		// Export-backed: use original logic (quota ID from export description)
-		if err := isiConfig.isiSvc.DeleteQuotaByExportIDWithZone(ctx, volName, exportID, accessZone); err != nil {
-			jsonError, ok := err.(*isiApi.JSONError)
-			if ok {
-				if jsonError.StatusCode != 404 {
-					return nil, err
-				}
+		// Export-backed: quota ID comes from the export description. When the export has no
+		// marker (an adopted brownfield export) and the driver manages quotas, the quota is
+		// found by a zone-scoped path lookup. A 404 is tolerated for idempotency. Any other
+		// backend condition, including a zone that does not support quota operations
+		// (quota_zone_aware=false), fails the delete clearly with no System-zone fallback and
+		// leaves the existing quota, export and data untouched (ER FR-9.1, NFR-2).
+		if err := isiConfig.isiSvc.DeleteQuotaByExportIDWithZoneFallback(ctx, volName, exportID, accessZone, quotaZoneMode, quotaEnabled); err != nil {
+			if jsonError, ok := err.(*isiApi.JSONError); ok && jsonError.StatusCode == 404 {
+				csmlog.WithContext(ctx).Debugf("quota already deleted (404), continuing")
 			} else {
-				return nil, err
+				return nil, quotaOpError(ctx, err, "volume deletion", quotaOperationDelete, accessZone, quotaZoneMode)
 			}
 		}
-	}
-
-	if !directoryBacked {
-		// Export-backed mode: delete the per-volume export
-		// Before deleting the Volume, we would like to check if there are any
-		// NFS exports which still exist on the Volume. These exports could
-		// have been created out-of-band outside of CSI Driver.
-		path := isilonfs.GetPathForVolume(isiPath, volName)
-		params := isiApi.OrderedValues{
-			{[]byte("path"), []byte(path)},
-			{[]byte("zone"), []byte(accessZone)},
-		}
-		exports, err := isiConfig.isiSvc.GetExportsWithParams(ctx, params)
-		if err != nil {
-			jsonError, ok := err.(*isiApi.JSONError)
-			if ok {
-				if jsonError.StatusCode != 404 {
-					return nil, err
-				}
-			}
-			return nil, err
-		}
-
-		if exports != nil && exports.Total == 1 && exports.Exports[0].ID == exportID {
-			csmlog.WithContext(ctx).Infof("controller begins to unexport id '%d', target path '%s', access zone '%s'", exportID, volName, accessZone)
-			if err := isiConfig.isiSvc.UnexportByIDWithZone(ctx, exportID, accessZone); err != nil {
-				return nil, err
-			}
-		} else if exports != nil && exports.Total > 1 {
-			return nil, fmt.Errorf("exports found for volume %s in AccessZone %s. It is not safe to delete the volume", volName, accessZone)
-		}
-	} else {
-		// Directory-backed mode: shared export is never deleted
-		csmlog.WithContext(ctx).WithFields(csmlog.Fields{
-			"exportID":   exportID,
-			"exportPath": exportPath,
-		}).Debug("Skipping export deletion for directory-backed volume (shared export protection)")
 	}
 
 	// Compute the full volume path for writable snapshot cleanup (always based on isiPath)
@@ -1739,23 +2207,57 @@ func (s *service) DeleteVolume(
 		}
 	}
 
-	// Now pick the correct base path for deleting the actual directory
+	// Remove the directory before its export. If directory removal fails, the export is
+	// deliberately retained so a retry can discover the volume and complete cleanup.
 	var volumeBasePath string
 	if directoryBacked {
-		// For directory-backed volumes, the directory lives under the shared export
 		volumeBasePath = exportPath
 	} else {
-		// For export-backed volumes, the directory lives under isiPath
 		volumeBasePath = isiPath
 	}
-
-	if !isiConfig.isiSvc.IsVolumeExistent(ctx, volumeBasePath, "", volName) {
-		csmlog.WithContext(ctx).Debugf("volume '%s' not found under '%s', skip calling delete directory.", volName, volumeBasePath)
-	} else {
-		csmlog.WithContext(ctx).Debugf("deleting directory '%s' under base path '%s'", volName, volumeBasePath)
-		if err := isiConfig.isiSvc.DeleteVolume(ctx, volumeBasePath, volName); err != nil {
-			return nil, err
+	removeDirectory := func() error {
+		if !isiConfig.isiSvc.IsVolumeExistent(ctx, volumeBasePath, "", volName) {
+			csmlog.WithContext(ctx).Debugf("volume '%s' not found under '%s', skip calling delete directory.", volName, volumeBasePath)
+			return nil
 		}
+		csmlog.WithContext(ctx).Debugf("deleting directory '%s' under base path '%s'", volName, volumeBasePath)
+		return isiConfig.isiSvc.DeleteVolume(ctx, volumeBasePath, volName)
+	}
+
+	removeExport := func() error {
+		if directoryBacked {
+			csmlog.WithContext(ctx).WithFields(csmlog.Fields{
+				"exportID":   exportID,
+				"exportPath": exportPath,
+			}).Debug("Skipping export deletion for directory-backed volume (shared export protection)")
+			return nil
+		}
+
+		path := isilonfs.GetPathForVolume(isiPath, volName)
+		params := isiApi.OrderedValues{
+			{[]byte("path"), []byte(path)},
+			{[]byte("zone"), []byte(accessZone)},
+		}
+		exports, err := isiConfig.isiSvc.GetExportsWithParams(ctx, params)
+		if err != nil {
+			jsonError, ok := err.(*isiApi.JSONError)
+			if ok && jsonError.StatusCode == 404 {
+				return nil
+			}
+			return err
+		}
+		if exports != nil && exports.Total == 1 && exports.Exports[0].ID == exportID {
+			csmlog.WithContext(ctx).Infof("controller begins to unexport id '%d', target path '%s', access zone '%s'", exportID, volName, accessZone)
+			return isiConfig.isiSvc.UnexportByIDWithZone(ctx, exportID, accessZone)
+		}
+		if exports != nil && exports.Total > 1 {
+			return fmt.Errorf("exports found for volume %s in AccessZone %s. It is not safe to delete the volume", volName, accessZone)
+		}
+		return nil
+	}
+
+	if err := deleteVolumeArtifacts(removeDirectory, removeExport); err != nil {
+		return nil, err
 	}
 	return &csi.DeleteVolumeResponse{}, nil
 }
@@ -1792,6 +2294,10 @@ var (
 	removeSnapshotFunc = func(isiConfig *IsilonClusterConfig) func(ctx context.Context, snapID int64, snapName string) error {
 		return isiConfig.isiSvc.client.RemoveSnapshot
 	}
+
+	removeSnapshotWithZoneFunc = func(isiConfig *IsilonClusterConfig) func(ctx context.Context, identity, accessZone string) error {
+		return isiConfig.isiSvc.DeleteSnapshotWithZone
+	}
 )
 
 func isIgnorableWritableSnapshotLookupError(err error) bool {
@@ -1802,9 +2308,16 @@ func isIgnorableWritableSnapshotLookupError(err error) bool {
 		return true
 	}
 	errMsg := strings.ToLower(err.Error())
+	// Privilege errors (ISI_PRIV_SNAPSHOT_WRITE) are ignorable on the lookup path:
+	// a user lacking the write-snapshot privilege also cannot have created a writable
+	// snapshot, so the lookup result is semantically equivalent to "not found".
+	// Treating the privilege error as non-ignorable would block DeleteVolume for all
+	// regular volumes managed by restricted tenant users, which is incorrect.
 	return strings.Contains(errMsg, "not a member of writablesnapshot domain") ||
 		strings.Contains(errMsg, "writable snapshot not found") ||
-		strings.Contains(errMsg, "failed to open path")
+		strings.Contains(errMsg, "failed to open path") ||
+		strings.Contains(errMsg, "privilege check failed") ||
+		strings.Contains(errMsg, "isi_priv_snapshot_write")
 }
 
 func isIgnorableWritableSnapshotDeleteError(err error) bool {
@@ -1865,6 +2378,13 @@ func (s *service) processSnapshotTrackingDirectoryDuringDeleteVolume(
 		// There are no more volumes present which were created using this snapshot
 		// This indicates that there are only three subdirectories ., .. and snapshot delete marker.
 		if totalSubDirectories == 3 {
+			// Resolve the snapshot channel before removing the export and tracking directory,
+			// so an unsupported configuration fails without leaving the snapshot orphaned.
+			useV27SnapshotAPI, queryZone, channelErr := isiConfig.snapshotChannelMode(accessZone)
+			if channelErr != nil {
+				csmlog.WithContext(ctx).Errorf("error determining snapshot channel mode: '%s'", channelErr.Error())
+				return channelErr
+			}
 			err = unexportByIDWithZoneFunc(isiConfig)(ctx, export.ID, accessZone)
 			if err != nil {
 				csmlog.WithContext(ctx).Errorf("failed to delete snapshot directory export with id '%v'", export.ID)
@@ -1876,7 +2396,12 @@ func (s *service) processSnapshotTrackingDirectoryDuringDeleteVolume(
 				return nil
 			}
 			// Delete snapshot
-			err = removeSnapshotFunc(isiConfig)(context.Background(), -1, snapshotName)
+			if useV27SnapshotAPI {
+				logSnapshotChannel(ctx, "DeleteSnapshot", isiConfig, accessZone, useV27SnapshotAPI)
+				err = removeSnapshotWithZoneFunc(isiConfig)(ctx, snapshotName, queryZone)
+			} else {
+				err = removeSnapshotFunc(isiConfig)(ctx, -1, snapshotName)
+			}
 			if err != nil {
 				csmlog.WithContext(ctx).Errorf("error deleting snapshot: '%s'", err.Error())
 				return nil
@@ -1893,6 +2418,10 @@ func (s *service) processSnapshotTrackingDirectoryDuringDeleteVolume(
 	}
 
 	return nil
+}
+
+func isDirectoryBackedExport(exportPath, volumeName string) bool {
+	return fPath.Base(fPath.Clean(exportPath)) != volumeName
 }
 
 func (s *service) ControllerExpandVolume(
@@ -1922,7 +2451,11 @@ func (s *service) ControllerExpandVolume(
 
 	volName, exportID, accessZone, clusterName, err := id.ParseNormalizedVolumeID(ctx, req.GetVolumeId())
 	if err != nil {
-		return nil, status.Error(codes.NotFound, err.Error())
+		// A malformed/unparseable volume handle is an invalid request, not a missing
+		// resource: return InvalidArgument so it is not retried as a transient
+		// not-found, and warn for operator diagnostics (ER FR-9.1, snapshot-ER model).
+		logInvalidVolumeHandle(ctx, "controller_expand", req.GetVolumeId(), err)
+		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
 	isiConfig, err := s.getIsilonConfig(ctx, &clusterName)
@@ -1946,14 +2479,13 @@ func (s *service) ControllerExpandVolume(
 	requiredBytes := req.GetCapacityRange().GetRequiredBytes()
 
 	// Detect directory-backed mode using volume ID provisioning mode
-	isiPath := isiConfig.IsiPath
 	_, _, _, _, provisioningMode, parseErr := id.ParseVolumeIDWithMode(ctx, req.GetVolumeId())
 	directoryBacked := (provisioningMode == id.ProvisioningModeDirectory)
 
 	// Get export to determine the actual export path for fallback detection
 	export, err := isiConfig.isiSvc.GetExportByIDWithZone(ctx, exportID, accessZone)
-	if err != nil {
-		return nil, status.Errorf(codes.NotFound, "export '%d' not found in access zone '%s': %v", exportID, accessZone, err)
+	if err != nil || export == nil {
+		return nil, exportLookupError(err, exportID, accessZone)
 	}
 
 	exportPath := ""
@@ -1963,10 +2495,7 @@ func (s *service) ControllerExpandVolume(
 
 	detectionMethod := "volumeID"
 	if parseErr != nil || provisioningMode == "" {
-		// Fallback: For directory-backed volumes, the export path is the shared export (parent directory)
-		// For export-backed volumes, the export path contains the volume name as the last component
-		expectedVolumePath := isilonfs.GetPathForVolume(isiPath, volName)
-		directoryBacked = (exportPath != expectedVolumePath)
+		directoryBacked = isDirectoryBackedExport(exportPath, volName)
 		detectionMethod = "pathComparison"
 		if parseErr != nil {
 			csmlog.WithContext(ctx).Debugf("Failed to parse volume ID with mode: %v, using path-based detection", parseErr)
@@ -1982,6 +2511,18 @@ func (s *service) ControllerExpandVolume(
 		}).Info("Directory-backed volume detected in ControllerExpandVolume")
 	}
 
+	// Resolve the zone-scoped quota mode (per-cluster flag x APIVersion). The
+	// unsupported true+<27 cell is rejected before any SDK call (ER FR-4.1).
+	quotaZoneMode, quotaModeErr := s.resolveQuotaZoneMode(isiConfig, isiConfig.isiSvc.oneFSAPIVersion())
+	if quotaModeErr != nil {
+		return nil, quotaModeErr
+	}
+	// Case 4-empty guard: reject before any SDK call when the target zone is missing
+	// on the zone-scoped path (ER FR-5).
+	if err := validateResolvedZone(quotaZoneMode, accessZone); err != nil {
+		return nil, err
+	}
+
 	// Get quota: directory-backed uses path-based lookup, export-backed uses export description
 	var quota isi.Quota
 	var quotaErr error
@@ -1990,16 +2531,16 @@ func (s *service) ControllerExpandVolume(
 		// For directory-backed volumes, the quota is on the subdirectory, not the shared export
 		volumePath := isilonfs.GetPathForVolume(exportPath, volName)
 		csmlog.WithContext(ctx).Debugf("attempting to get quota for directory-backed volume at path '%s'", volumePath)
-		quota, quotaErr = isiConfig.isiSvc.GetQuotaByPath(ctx, volumePath)
+		quota, quotaErr = isiConfig.isiSvc.GetQuotaByPath(ctx, volumePath, accessZone, quotaZoneMode)
 	} else {
-		quota, quotaErr = isiConfig.isiSvc.GetVolumeQuota(ctx, volName, exportID, accessZone)
+		quota, quotaErr = isiConfig.isiSvc.GetVolumeQuota(ctx, volName, exportID, accessZone, quotaZoneMode)
 	}
 
 	quotaExists := (quotaErr == nil && quota != nil)
 
 	if s.opts.QuotaEnabled || quotaExists {
 		if quotaErr != nil {
-			return nil, status.Errorf(codes.NotFound, "quota not found for volume '%s': %v", volName, quotaErr)
+			return nil, quotaOpError(ctx, quotaErr, "volume expansion", quotaOperationUpdate, accessZone, quotaZoneMode)
 		}
 
 		quotaSizeHard := quota.Thresholds.Hard
@@ -2016,10 +2557,14 @@ func (s *service) ControllerExpandVolume(
 			return nil, status.Errorf(codes.Internal, "Hard limit is 0, cannot proceed with volume expansion")
 		}
 
-		updatedSoftLimit := quotaSizeSoft * (requiredBytes / quotaSizeHard)
-		updatedAdvisoryLimit := quotaSizeAdvisory * (requiredBytes / quotaSizeHard)
+		// Rescale soft/advisory proportionally to the new hard limit using
+		// multiply-before-divide (overflow-safe); the prior integer-division form
+		// quotaSize* * (requiredBytes / quotaSizeHard) collapsed to a stale value
+		// (ER FR-4.1).
+		updatedSoftLimit := rescaleThreshold(quotaSizeSoft, requiredBytes, quotaSizeHard)
+		updatedAdvisoryLimit := rescaleThreshold(quotaSizeAdvisory, requiredBytes, quotaSizeHard)
 
-		if err = isiConfig.isiSvc.UpdateQuotaSize(ctx, quota.ID, requiredBytes, updatedSoftLimit, updatedAdvisoryLimit, quotaSoftGrace); err != nil {
+		if err = isiConfig.isiSvc.UpdateQuotaSize(ctx, quota.ID, requiredBytes, updatedSoftLimit, updatedAdvisoryLimit, quotaSoftGrace, accessZone, quotaZoneMode); err != nil {
 			return nil, status.Errorf(codes.Internal, "failed to update quota: %v", err)
 		}
 	}
@@ -2143,7 +2688,11 @@ func (s *service) ControllerPublishVolume(
 
 	volName, exportID, accessZone, clusterName, err := id.ParseNormalizedVolumeID(ctx, volID)
 	if err != nil {
-		return nil, status.Error(codes.NotFound, GetMessageWithReqID(runID, "failed to parse volume ID '%s', error : '%v'", volID, err))
+		// A malformed/unparseable volume handle is an invalid request. Return
+		// InvalidArgument (matching ControllerUnpublishVolume) instead of NotFound so
+		// attach and detach classify a bad handle consistently (ER FR-9.1 model).
+		logInvalidVolumeHandle(ctx, "controller_publish", volID, err)
+		return nil, status.Error(codes.InvalidArgument, GetMessageWithReqID(runID, "failed to parse volume ID '%s', error : '%v'", volID, err))
 	}
 
 	isiConfig, err := s.getIsilonConfig(ctx, &clusterName)
@@ -2163,6 +2712,19 @@ func (s *service) ControllerPublishVolume(
 
 	if exportID == 0 {
 		return nil, status.Error(codes.InvalidArgument, "invalid export ID")
+	}
+
+	// Resolve the export once, up front, for export-backed volumes so a nonexistent
+	// export, or a PAPI failure, is reported as what it is. Later checks (volume
+	// directory, OtherClientsAlreadyAdded) swallow lookup errors or fail for unrelated
+	// reasons: OtherClientsAlreadyAdded returns true "as a safer value" when the lookup
+	// fails, which surfaced as a misleading "export N already has other clients"
+	// NotFound for an export that does not exist.
+	if _, _, _, _, handleMode, _ := id.ParseVolumeIDWithMode(ctx, volID); handleMode != id.ProvisioningModeDirectory && volumeContext["ProvisioningMode"] != "directory" {
+		if exp, expErr := isiConfig.isiSvc.GetExportByIDWithZone(ctx, exportID, accessZone); expErr != nil || exp == nil {
+			lookupErr := exportLookupError(expErr, exportID, accessZone)
+			return nil, status.Error(status.Code(lookupErr), GetMessageWithReqID(runID, "%s", status.Convert(lookupErr).Message()))
+		}
 	}
 
 	if exportPath = volumeContext[ExportPathParam]; exportPath == "" {
@@ -2507,7 +3069,7 @@ func (s *service) ListVolumes(ctx context.Context,
 	}
 
 	// Get the default cluster config
-	clusterName := s.defaultIsiClusterName
+	clusterName := s.getDefaultIsiClusterName()
 	isiConfig, err := s.getIsilonConfig(ctx, &clusterName)
 	if err != nil {
 		csmlog.WithContext(ctx).Errorf("Failed to get Isilon config with error %v", err.Error())
@@ -2741,6 +3303,11 @@ func (s *service) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsReque
 	snapshots, nextToken, err := s.listPowerScaleSnapshots(ctx, startToken, maxEntries, snapshotID, sourceVolID)
 	if err != nil {
 		csmlog.WithContext(ctx).Errorf("Failed to list snapshots: %v", err)
+		if st, ok := status.FromError(err); ok {
+			if st.Code() == codes.InvalidArgument || st.Code() == codes.FailedPrecondition {
+				return nil, status.Error(st.Code(), GetMessageWithReqID(runID, "%s", st.Message()))
+			}
+		}
 		return nil, status.Error(codes.Internal, GetMessageWithReqID(runID, "failed to list snapshots: %v", err.Error()))
 	}
 
@@ -2767,92 +3334,283 @@ func (s *service) ListSnapshots(ctx context.Context, req *csi.ListSnapshotsReque
 func (s *service) listPowerScaleSnapshots(ctx context.Context, startToken, maxEntries int, snapID, srcID string) (isi.SnapshotList, string, error) {
 	csmlog.WithContext(ctx).Infof("Entering listPowerScaleSnapshots: snapID=%s, srcID=%s", snapID, srcID)
 
-	var filteredSnapshots isi.SnapshotList
-	var totalSnapshots int
+	clusters, _, defaultConfig := s.getSnapshotClusterConfig()
 
-	for _, config := range s.getIsilonClusters() {
-		snapshots, err := config.isiSvc.GetSnapshots(ctx)
+	// Resolve target cluster and access zone from request filters if provided.
+	var filterCluster, filterZone string
+	if snapID != "" {
+		_, snapshotCluster, snapshotZone, err := id.ParseNormalizedSnapshotID(ctx, snapID)
+		if err == nil {
+			filterCluster = snapshotCluster
+			filterZone = snapshotZone
+		}
+	}
+	if srcID != "" {
+		_, _, sourceZone, sourceCluster, err := id.ParseNormalizedVolumeID(ctx, srcID)
+		if err == nil {
+			if filterCluster != "" && sourceCluster != "" && filterCluster != sourceCluster {
+				// Mismatched cluster filters return empty
+				return nil, "", nil
+			}
+			if filterZone != "" && sourceZone != "" && filterZone != sourceZone {
+				// Mismatched zone filters return empty
+				return nil, "", nil
+			}
+			if filterCluster == "" {
+				filterCluster = sourceCluster
+			}
+			if filterZone == "" {
+				filterZone = sourceZone
+			}
+		}
+	}
+
+	if filterCluster != "" {
+		// Specific cluster requested via filters
+		var targetConfig *IsilonClusterConfig
+		for _, c := range clusters {
+			if c.ClusterName == filterCluster {
+				targetConfig = c
+				break
+			}
+		}
+		if targetConfig == nil {
+			// Cluster not configured in driver
+			return nil, "", nil
+		}
+		clusters = []*IsilonClusterConfig{targetConfig}
+	} else if defaultConfig != nil && defaultConfig.zoneAwareSnapshotEnabled() {
+		// Unfiltered list with zoneAwareSnapshot enabled on default cluster
+		clusters = []*IsilonClusterConfig{defaultConfig}
+	}
+
+	targetClusterName := ""
+	if filterCluster != "" {
+		targetClusterName = filterCluster
+	} else if defaultConfig != nil {
+		targetClusterName = defaultConfig.ClusterName
+	}
+	selectedZone := s.opts.AccessZone
+	if filterZone != "" {
+		selectedZone = filterZone
+	} else if defaultConfig != nil && defaultConfig.AccessZone != "" {
+		selectedZone = defaultConfig.AccessZone
+	}
+	zoneScoped := (defaultConfig != nil && defaultConfig.zoneAwareSnapshotEnabled()) || (filterCluster != "" && len(clusters) == 1 && clusters[0].zoneAwareSnapshotEnabled())
+
+	csmlog.WithContext(ctx).WithFields(csmlog.Fields{
+		"snapshotChannel": snapshotChannelName(zoneScoped),
+		"targetCluster":   targetClusterName,
+		"accessZone":      selectedZone,
+	}).Info("ListSnapshots: snapshot channel selected")
+
+	type matchedSnapshot struct {
+		snap   isi.Snapshot
+		config *IsilonClusterConfig
+		zone   string
+	}
+	var matched []matchedSnapshot
+	omittedCount := 0
+	for _, config := range clusters {
+		clusterZone := config.AccessZone
+		if clusterZone == "" {
+			clusterZone = s.opts.AccessZone
+		}
+		if filterZone != "" {
+			clusterZone = filterZone
+		}
+		isClusterZoneScoped := config.zoneAwareSnapshotEnabled()
+
+		var snapshots isi.SnapshotList
+		var err error
+		useV27SnapshotAPI, queryZone, channelErr := config.snapshotChannelMode(clusterZone)
+		if channelErr != nil {
+			return nil, "", channelErr
+		}
+		if useV27SnapshotAPI {
+			if queryZone != "" && config.zonePathCacheLoaded() {
+				if _, ok := config.zonePaths.entries()[queryZone]; !ok {
+					zone, err := config.isiSvc.GetZoneByName(ctx, queryZone)
+					if isZoneChangeDeniedError(err) {
+						return nil, "", zoneAccessDeniedError(err, config.ClusterName, queryZone)
+					}
+					if err != nil || zone == nil {
+						csmlog.WithContext(ctx).WithFields(csmlog.Fields{
+							"cluster":    config.ClusterName,
+							"accessZone": queryZone,
+						}).Warnf("Access zone does not exist on cluster, returning empty snapshots")
+						continue
+					}
+				}
+			}
+			snapshots, err = config.isiSvc.GetSnapshotsWithZone(ctx, queryZone)
+			if err != nil {
+				// A zone-aware listing failure is returned as-is; it is never retried through v1.
+				return nil, "", zoneAccessDeniedError(err, config.ClusterName, queryZone)
+			}
+		} else {
+			snapshots, err = config.isiSvc.GetSnapshots(ctx)
+		}
 		if err != nil {
 			csmlog.WithContext(ctx).WithFields(csmlog.Fields{"cluster": config.ClusterName}).Errorf("Failed to get snapshots: %v", err)
 			continue
 		}
 		csmlog.WithContext(ctx).WithFields(csmlog.Fields{"cluster": config.ClusterName}).Debugf("Fetched snapshots: count=%d", len(snapshots))
 
-		totalSnapshots += len(snapshots)
-
-		if startToken < totalSnapshots {
-			var snapsToProcess int
-			if maxEntries == 0 {
-				snapsToProcess = len(snapshots)
-			} else {
-				snapsToProcess = maxEntries - len(filteredSnapshots)
+		for _, snap := range snapshots {
+			if !shouldIncludeSnapshot(ctx, snap, snapID, srcID, config, clusterZone, isClusterZoneScoped) {
+				continue
 			}
-
-			processedSnaps := 0
-			for _, snap := range snapshots {
-				if shouldIncludeSnapshot(ctx, snap, snapID, srcID) {
-					csmlog.WithContext(ctx).WithFields(csmlog.Fields{"cluster": config.ClusterName, "snapshotID": snap.ID}).Debugf("Including snapshot: ID=%d", snap.ID)
-					normalizeSnapshot(ctx, snap, config, s)
-					filteredSnapshots = append(filteredSnapshots, snap)
-					processedSnaps++
-
-					if processedSnaps == snapsToProcess {
-						break
-					}
-				}
+			zone, ok := snapshotZoneForListing(ctx, snap, config, clusterZone, isClusterZoneScoped)
+			if !ok {
+				omittedCount++
+				continue
 			}
-
-			if len(filteredSnapshots) >= startToken+maxEntries {
-				break
-			}
+			matched = append(matched, matchedSnapshot{snap: snap, config: config, zone: zone})
 		}
 	}
 
+	totalSnapshots := len(matched)
 	if startToken > totalSnapshots {
 		err := fmt.Errorf("startingToken=%d > totalSnapshots=%d", startToken, totalSnapshots)
 		csmlog.WithContext(ctx).Errorf("Invalid starting token: %v", err)
 		return nil, "", status.Errorf(codes.Aborted, "invalid starting token, error: %s", err.Error())
 	}
 
-	remaining := totalSnapshots - startToken
-	if maxEntries == 0 || maxEntries > remaining {
-		maxEntries = remaining
-	}
-
+	endToken := totalSnapshots
 	nextToken := ""
-	if startToken+maxEntries < totalSnapshots {
-		nextToken = fmt.Sprintf("%d", startToken+len(filteredSnapshots))
+	if maxEntries > 0 && startToken+maxEntries < totalSnapshots {
+		endToken = startToken + maxEntries
+		nextToken = strconv.Itoa(endToken)
 	}
 
-	csmlog.WithContext(ctx).Infof("Returning snapshot slice: start=%d, count=%d, nextToken=%s", startToken, len(filteredSnapshots), nextToken)
-	return filteredSnapshots[startToken:], nextToken, nil
+	exports := newSnapshotExportIndex()
+	var filteredSnapshots isi.SnapshotList
+	for _, m := range matched[startToken:endToken] {
+		csmlog.WithContext(ctx).WithFields(csmlog.Fields{"cluster": m.config.ClusterName, "snapshotID": m.snap.ID}).Debugf("Including snapshot: ID=%d", m.snap.ID)
+		normalizeSnapshot(ctx, m.snap, m.config, m.zone, exports)
+		filteredSnapshots = append(filteredSnapshots, m.snap)
+	}
+
+	csmlog.WithContext(ctx).WithFields(csmlog.Fields{
+		"filterCluster": filterCluster,
+		"filterZone":    filterZone,
+		"returnedCount": len(filteredSnapshots),
+		"omittedCount":  omittedCount,
+	}).Infof("Returning snapshot slice: start=%d, count=%d, nextToken=%s", startToken, len(filteredSnapshots), nextToken)
+	return filteredSnapshots, nextToken, nil
 }
 
-func shouldIncludeSnapshot(ctx context.Context, snap isi.Snapshot, snapID, srcID string) bool {
+func shouldIncludeSnapshot(ctx context.Context, snap isi.Snapshot, snapID, srcID string, config *IsilonClusterConfig, selectedZone string, zoneScoped bool) bool {
 	if snapID != "" {
-		id, _, _, _ := id.ParseNormalizedSnapshotID(ctx, snapID)
-		return strconv.FormatInt(snap.ID, 10) == id
+		snapshotID, snapshotCluster, snapshotZone, err := id.ParseNormalizedSnapshotID(ctx, snapID)
+		if err != nil || strconv.FormatInt(snap.ID, 10) != snapshotID {
+			return false
+		}
+		if snapshotCluster != "" && snapshotCluster != config.ClusterName {
+			return false
+		}
+		if zoneScoped && snapshotZone != "" && !strings.EqualFold(snapshotZone, selectedZone) {
+			return false
+		}
 	}
 	if srcID != "" {
-		srcName, _, _, _, _ := id.ParseNormalizedVolumeID(ctx, srcID)
-		return strings.EqualFold(srcName, isilonfs.GetVolumeNameFromExportPath(snap.Path))
+		srcName, _, sourceZone, sourceCluster, err := id.ParseNormalizedVolumeID(ctx, srcID)
+		if err != nil || !strings.EqualFold(srcName, isilonfs.GetVolumeNameFromExportPath(snap.Path)) {
+			return false
+		}
+		if sourceCluster != "" && sourceCluster != config.ClusterName {
+			return false
+		}
+		if zoneScoped && sourceZone != "" && !strings.EqualFold(sourceZone, selectedZone) {
+			return false
+		}
 	}
 	return true
+}
+
+// snapshotZoneForListing returns the access zone used to normalize a listed snapshot.
+// A zone-scoped (v27) listing uses the request zone. Otherwise the zone is resolved from
+// the snapshot path against the cached zone base paths; when no cached zone contains the
+// path the snapshot is omitted. Without a zone cache (degraded start) the legacy default
+// zone is kept.
+func snapshotZoneForListing(ctx context.Context, snap isi.Snapshot, config *IsilonClusterConfig, selectedZone string, zoneScoped bool) (string, bool) {
+	if zoneScoped {
+		return selectedZone, true
+	}
+	if !config.zonePathCacheLoaded() {
+		csmlog.WithContext(ctx).WithFields(csmlog.Fields{"cluster": config.ClusterName, "snapshotId": snap.ID, "accessZone": selectedZone, "defaultingApplied": true}).
+			Debug("zone path cache unavailable; using the default access zone")
+		return selectedZone, true
+	}
+	zone, _, ok := config.resolveZoneFromPath(snap.Path)
+	if !ok {
+		csmlog.WithContext(ctx).WithFields(csmlog.Fields{"event": "zone_unresolvable", "cluster": config.ClusterName}).
+			Warnf("snapshot_id=%d, path=%s, reason=no_matching_zone", snap.ID, snap.Path)
+		return "", false
+	}
+	return zone, true
+}
+
+// snapshotExportIndex prefetches the exports of each cluster and zone once per
+// ListSnapshots call, so snapshots are normalized with in-memory path lookups.
+type snapshotExportIndex struct {
+	byZone map[string]map[string]isi.Export
+	failed map[string]bool
+}
+
+func newSnapshotExportIndex() *snapshotExportIndex {
+	return &snapshotExportIndex{byZone: map[string]map[string]isi.Export{}, failed: map[string]bool{}}
+}
+
+func (idx *snapshotExportIndex) lookup(ctx context.Context, config *IsilonClusterConfig, zone, path string) isi.Export {
+	key := config.ClusterName + "/" + zone
+	if idx.failed[key] {
+		return nil
+	}
+	byPath, ok := idx.byZone[key]
+	if !ok {
+		exports, err := config.isiSvc.GetExportsWithZone(ctx, zone)
+		if err != nil {
+			csmlog.WithContext(ctx).WithFields(csmlog.Fields{"cluster": config.ClusterName, "accessZone": zone}).
+				Warnf("failed to prefetch exports; source volume IDs are not normalized: %v", err)
+			idx.failed[key] = true
+			return nil
+		}
+		byPath = make(map[string]isi.Export, len(exports))
+		for _, export := range exports {
+			if export == nil || export.Paths == nil {
+				continue
+			}
+			for _, exportPath := range *export.Paths {
+				byPath[fPath.Clean(exportPath)] = export
+			}
+		}
+		idx.byZone[key] = byPath
+	}
+	return byPath[fPath.Clean(path)]
 }
 
 // normalizeSnapshot updates the snapshot name and path with normalized IDs to convert isi snapshot into csi snapshot.
 // It replaces the snapshot name with a normalized snapshot ID (e.g. 12345=_=_=cluster1=_=_=zone1)
 // and the snapshot path with a normalized volume ID of the source volume (e.g. k8s-e89c9d089e=_=_=19=_=_=csi0zone=_=_=cluster1).
-func normalizeSnapshot(ctx context.Context, snap isi.Snapshot, config *IsilonClusterConfig, s *service) {
-	csmlog.WithContext(ctx).WithFields(csmlog.Fields{"snapshotID": snap.ID}).Debugf("Normalizing snapshot: ID=%d", snap.ID)
+// The source export is looked up in the prefetched export index for the snapshot zone. When the
+// zone path cache is unavailable the legacy per-snapshot export lookup is kept.
+func normalizeSnapshot(ctx context.Context, snap isi.Snapshot, config *IsilonClusterConfig, accessZone string, exports *snapshotExportIndex) {
+	csmlog.WithContext(ctx).WithFields(csmlog.Fields{"snapshotId": snap.ID, "accessZone": accessZone}).Debugf("Normalizing snapshot: ID=%d", snap.ID)
 
-	snap.Name = id.GetNormalizedSnapshotID(ctx, strconv.FormatInt(snap.ID, 10), config.ClusterName, s.opts.AccessZone)
+	snap.Name = id.GetNormalizedSnapshotID(ctx, strconv.FormatInt(snap.ID, 10), config.ClusterName, accessZone)
 	volName := isilonfs.GetVolumeNameFromExportPath(snap.Path)
-	export, _ := config.isiSvc.GetExportWithPath(ctx, snap.Path)
+	var export isi.Export
+	if config.zoneAwareSnapshotEnabled() || config.zonePathCacheLoaded() {
+		export = exports.lookup(ctx, config, accessZone, snap.Path)
+	} else {
+		export, _ = config.isiSvc.GetExportWithPath(ctx, snap.Path)
+	}
 
 	if export != nil {
 		snap.Path = id.GetNormalizedVolumeID(ctx, volName, export.ID, export.Zone, config.ClusterName)
-		csmlog.WithContext(ctx).WithFields(csmlog.Fields{"snapshotID": snap.ID}).Debugf("Normalized with export: exportID=%d, zone=%s", export.ID, export.Zone)
+		csmlog.WithContext(ctx).WithFields(csmlog.Fields{"snapshotId": snap.ID}).Debugf("Normalized with export: exportID=%d, zone=%s", export.ID, export.Zone)
 	}
 }
 
@@ -2882,7 +3640,12 @@ func (s *service) ControllerUnpublishVolume(
 
 	volumeName, exportID, accessZone, clusterName, err := id.ParseNormalizedVolumeID(ctx, req.VolumeId)
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, GetMessageWithReqID(runID, "failed to parse volume ID %s, error : %s", req.VolumeId, err.Error()))
+		// A handle that cannot be parsed could never have been published (Publish
+		// rejects it with InvalidArgument), so there is nothing to detach. Treat it as
+		// already detached: returning an error here would make the external-attacher retry
+		// forever and leave a permanent VolumeAttachment finalizer that blocks PV deletion.
+		logInvalidVolumeHandle(ctx, "controller_unpublish", req.VolumeId, err)
+		return &csi.ControllerUnpublishVolumeResponse{}, nil
 	}
 
 	// Get the PV with the given volumeName
@@ -3292,7 +4055,7 @@ func (s *service) GetCapacity(
 
 	if _, ok := params[ClusterNameParam]; ok {
 		if params[ClusterNameParam] == "" {
-			clusterName = s.defaultIsiClusterName
+			clusterName = s.getDefaultIsiClusterName()
 		} else {
 			clusterName = params[ClusterNameParam]
 		}
@@ -3454,13 +4217,55 @@ func (s *service) controllerProbe(ctx context.Context, clusterConfig *IsilonClus
 		return fmt.Errorf("controller probe failed : '%v'", err)
 	}
 
+	// Retry a zone path cache that could not be populated when the configuration was loaded.
+	if clusterConfig.zonePaths != nil && !clusterConfig.zonePathCacheLoaded() {
+		refreshZonePaths(ctx, clusterConfig)
+	}
+
 	csmlog.WithContext(ctx).Debug("controller probe succeeded")
 
 	return nil
 }
 
-func mapSnapshotCreationError(runID string, err error) error {
+// snapshotStatusError returns a gRPC status error raised by the driver itself (for example the
+// FailedPrecondition returned when zone-aware snapshots are enabled on OneFS < 9.16) with its
+// original code, so it is not reported as an Internal backend failure.
+func snapshotStatusError(runID string, err error) error {
+	if st, ok := status.FromError(err); ok && st.Code() != codes.Unknown {
+		return status.Errorf(st.Code(), " ReqID=%s %s", runID, st.Message())
+	}
+	return nil
+}
+
+func mapSnapshotLookupError(runID string, err error) error {
+	if statusErr := snapshotStatusError(runID, err); statusErr != nil {
+		return statusErr
+	}
 	var jsonErr *isiApi.JSONError
+	if errors.As(err, &jsonErr) && jsonErr.StatusCode == http.StatusNotFound {
+		return status.Errorf(codes.NotFound, " ReqID=%s %s", runID, err.Error())
+	}
+	return status.Errorf(codes.Internal, " ReqID=%s %s", runID, err.Error())
+}
+
+// papiAuthZone is the access zone of the identity used for OneFS Platform API sessions;
+// PAPI sessions authenticate in the System zone.
+const papiAuthZone = "System"
+
+// isAuthorizationError reports whether PowerScale rejected a request for the configured identity.
+func isAuthorizationError(err error) bool {
+	var jsonErr *isiApi.JSONError
+	return errors.As(err, &jsonErr) && (jsonErr.StatusCode == http.StatusUnauthorized || jsonErr.StatusCode == http.StatusForbidden)
+}
+
+func mapSnapshotCreationError(runID string, err error) error {
+	if statusErr := snapshotStatusError(runID, err); statusErr != nil {
+		return statusErr
+	}
+	var jsonErr *isiApi.JSONError
+	if errors.As(err, &jsonErr) && jsonErr.StatusCode == http.StatusUnauthorized {
+		return status.Errorf(codes.PermissionDenied, " ReqID=%s snapshot creation not authorized; no System-zone fallback was attempted: %s", runID, err.Error())
+	}
 	if errors.As(err, &jsonErr) && (jsonErr.StatusCode == http.StatusForbidden || jsonErr.StatusCode == http.StatusPaymentRequired) {
 		return status.Errorf(codes.FailedPrecondition, " ReqID=%s snapshot creation rejected by OneFS (possible licensing or privilege issue): %s", runID, err.Error())
 	}
@@ -3511,9 +4316,25 @@ func (s *service) CreateSnapshot(
 		isiPath     string
 	)
 
+	// The source volume's zone is authoritative for the snapshot. A legacy volume ID without
+	// a zone keeps the existing default-zone behavior.
+	defaultingApplied := accessZone == ""
+	if defaultingApplied {
+		accessZone = isiConfig.AccessZone
+	}
+
 	// Get export for the source volume
 	export, err := isiConfig.isiSvc.GetExportByIDWithZone(ctx, exportID, accessZone)
 	if err != nil {
+		if isAuthorizationError(err) {
+			csmlog.WithContext(ctx).WithFields(csmlog.Fields{
+				"event":      "source_zone_auth_denied",
+				"sourceZone": accessZone,
+				"authZone":   papiAuthZone,
+				"fallback":   "none",
+			}).Info("source volume access denied")
+			return nil, status.Errorf(codes.PermissionDenied, " ReqID=%s identity not authorized to manage source volume in zone '%s'; no System-zone fallback was attempted", runID, accessZone)
+		}
 		return nil, status.Error(codes.NotFound, err.Error())
 	}
 
@@ -3521,6 +4342,18 @@ func (s *service) CreateSnapshot(
 		return nil, status.Error(codes.NotFound, fmt.Sprintf("can't find paths for export with ID %d", exportID))
 	}
 	exportPath := (*export.Paths)[0]
+
+	if isiConfig.zoneAwareSnapshotEnabled() && isiConfig.zonePathCacheLoaded() {
+		if _, _, ok := isiConfig.resolveZoneFromPath(exportPath); !ok {
+			csmlog.WithContext(ctx).WithFields(csmlog.Fields{
+				"event":    "source_zone_unavailable",
+				"volume":   req.GetSourceVolumeId(),
+				"authZone": papiAuthZone,
+				"fallback": "none",
+			}).Info("source volume zone cannot be determined")
+			return nil, status.Errorf(codes.InvalidArgument, " ReqID=%s source volume '%s' does not map to a single supported access zone; no System-zone fallback was attempted", runID, req.GetSourceVolumeId())
+		}
+	}
 
 	// Detect if source volume is directory-backed by parsing volume ID mode
 	srcVolumeName, _, _, _, srcProvisioningMode, parseErr := id.ParseVolumeIDWithMode(ctx, req.GetSourceVolumeId())
@@ -3561,10 +4394,10 @@ func (s *service) CreateSnapshot(
 	// check if snapshot already exists
 	var snapshotByName isi.Snapshot
 	csmlog.WithContext(ctx).Infof("check for existence of snapshot '%s'", snapshotName)
-	if snapshotByName, err = isiConfig.isiSvc.GetSnapshot(ctx, snapshotName); snapshotByName != nil {
+	if snapshotByName, err = getSnapshotForConfig(ctx, isiConfig, snapshotName, accessZone); snapshotByName != nil {
 		if fPath.Base(snapshotByName.Path) == srcVolumeID {
 			// return the existent snapshot
-			return s.getCreateSnapshotResponse(ctx, strconv.FormatInt(snapshotByName.ID, 10), req.GetSourceVolumeId(), snapshotByName.Created, isiConfig.isiSvc.GetSnapshotSize(ctx, isiPath, snapshotName, accessZone), clusterName, accessZone), nil
+			return s.getCreateSnapshotResponse(ctx, strconv.FormatInt(snapshotByName.ID, 10), req.GetSourceVolumeId(), snapshotByName.Created, getSnapshotSizeFunc(isiConfig)(ctx, isiPath, snapshotName, accessZone), clusterName, accessZone), nil
 		}
 		// return already exists error
 		return nil, status.Error(codes.AlreadyExists,
@@ -3588,14 +4421,19 @@ func (s *service) CreateSnapshot(
 		"directoryBacked": isDirectoryBacked,
 	}).Info("CreateSnapshot: creating snapshot at path")
 
-	if snapshotNew, err = isiConfig.isiSvc.CreateSnapshot(ctx, path, snapshotName); err != nil {
+	if snapshotNew, err = createSnapshotForConfig(ctx, isiConfig, path, snapshotName, accessZone); err != nil {
 		return nil, mapSnapshotCreationError(runID, err)
 	}
-	_, _ = isiConfig.isiSvc.GetSnapshot(ctx, snapshotName)
 
-	csmlog.WithContext(ctx).Infof("snapshot creation is successful")
+	csmlog.WithContext(ctx).WithFields(csmlog.Fields{
+		"event":             "snapshot_created",
+		"sourceZone":        accessZone,
+		"authZone":          papiAuthZone,
+		"defaultZone":       isiConfig.AccessZone,
+		"defaultingApplied": defaultingApplied,
+	}).Info("snapshot creation is successful")
 	// return the response
-	return s.getCreateSnapshotResponse(ctx, strconv.FormatInt(snapshotNew.ID, 10), req.GetSourceVolumeId(), snapshotNew.Created, isiConfig.isiSvc.GetSnapshotSize(ctx, isiPath, snapshotName, accessZone), clusterName, accessZone), nil
+	return s.getCreateSnapshotResponse(ctx, strconv.FormatInt(snapshotNew.ID, 10), req.GetSourceVolumeId(), snapshotNew.Created, getSnapshotSizeFunc(isiConfig)(ctx, isiPath, snapshotName, accessZone), clusterName, accessZone), nil
 }
 
 // validateCreateSnapshotRequest validate the input params in CreateSnapshotRequest
@@ -3695,36 +4533,49 @@ func (s *service) DeleteSnapshot(
 		csmlog.WithContext(ctx).Warnf("snapshot ID '%s' is not a valid integer", snapshotID)
 		return &csi.DeleteSnapshotResponse{}, nil
 	}
-	snapshot, err := isiConfig.isiSvc.GetSnapshot(ctx, snapshotID)
+	snapshotZone := snapshotZoneForConfig(isiConfig, accessZone)
+	snapshot, err := getSnapshotForConfig(ctx, isiConfig, snapshotID, snapshotZone)
 	// Idempotency check
 	if err != nil {
-		jsonError, ok := err.(*isiApi.JSONError)
-		if !ok {
-			csmlog.WithContext(ctx).Error("type casting from error to JSONError failed, attempting to determine the error by parsing the error msg instead of the status code")
-			// Check the error message if failed to convert the error to JSONError
-			if snapshot == nil && strings.Contains(err.Error(), "not found") {
-				return &csi.DeleteSnapshotResponse{}, nil
+		// A non-System identity cannot address the access zone in the snapshot ID. The snapshot may
+		// still be in the zone the identity can access, so the lookup is treated like not found.
+		notFound := isZoneChangeDeniedError(err)
+		if !notFound {
+			if statusErr := snapshotStatusError(runID, err); statusErr != nil {
+				return nil, statusErr
 			}
+			jsonError, ok := err.(*isiApi.JSONError)
+			notFound = ok && jsonError.StatusCode == 404
+			if !ok {
+				csmlog.WithContext(ctx).Error("type casting from error to JSONError failed, attempting to determine the error by parsing the error msg instead of the status code")
+				// Check the error message if failed to convert the error to JSONError
+				notFound = snapshot == nil && strings.Contains(err.Error(), "not found")
+			}
+		}
+		if !notFound {
 			// Internal server error if the error is not about "not found"
 			return nil, status.Error(codes.Internal, GetMessageWithReqID(runID, "cannot check the existence of the snapshot: %s", err.Error()))
 		}
 
-		if jsonError.StatusCode == 404 {
+		if snapshot, snapshotZone, err = resolveSnapshotInOtherZones(ctx, runID, isiConfig, snapshotID, snapshotZone, "deleted"); err != nil {
+			return nil, err
+		}
+		if snapshot == nil {
 			return &csi.DeleteSnapshotResponse{}, nil
 		}
-		return nil, status.Error(codes.Internal, GetMessageWithReqID(runID, "cannot check the existence of the snapshot: %s", err.Error()))
+		accessZone = snapshotZone
 	}
 
 	// Get snapshot path
-	snapshotSourceVolumeIsiPath, _ := isiConfig.isiSvc.GetSnapshotSourceVolumeIsiPath(ctx, snapshotID)
+	snapshotSourceVolumeIsiPath := fPath.Dir(snapshot.Path)
 	csmlog.WithContext(ctx).Infof("Snapshot source volume isiPath is '%s'", snapshotSourceVolumeIsiPath)
-	snapshotIsiPath, err := isiConfig.isiSvc.GetSnapshotIsiPath(ctx, snapshotSourceVolumeIsiPath, snapshotID, accessZone)
+	snapshotIsiPath, err := snapshotIsiPathForConfig(ctx, isiConfig, snapshotSourceVolumeIsiPath, snapshotID, snapshotPathZone(isiConfig, snapshotZone, accessZone))
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, " ReqID%s error %s", runID, err.Error())
 	}
 	csmlog.WithContext(ctx).Debugf("The Isilon directory path of snapshot is= %v", snapshotIsiPath)
 
-	export, err := isiConfig.isiSvc.GetExportWithPathAndZone(ctx, snapshotIsiPath, accessZone)
+	export, err := isiConfig.isiSvc.GetExportWithPathAndZone(ctx, snapshotIsiPath, snapshotZone)
 	if err != nil {
 		// internal error
 		return nil, err
@@ -3734,14 +4585,14 @@ func (s *service) DeleteSnapshot(
 	// Check if there are any RO volumes created from this snapshot
 	// Note: This is true only for RO volumes from snapshots
 	if export != nil {
-		if err := s.processSnapshotTrackingDirectoryDuringDeleteSnapshot(ctx, export, snapshotIsiPath, accessZone, &deleteSnapshot, isiConfig); err != nil {
+		if err := s.processSnapshotTrackingDirectoryDuringDeleteSnapshot(ctx, export, snapshotIsiPath, snapshotZone, &deleteSnapshot, isiConfig); err != nil {
 			csmlog.WithContext(ctx).Errorf("Failed to get RO volume from snapshot %v ", err.Error())
 			return nil, err
 		}
 	}
 
 	if deleteSnapshot {
-		err = isiConfig.isiSvc.DeleteSnapshot(ctx, id, "")
+		err = deleteSnapshotForConfig(ctx, isiConfig, id, snapshotZone)
 		if err != nil {
 			// Check for dependency errors (writable snapshot volumes depend on this snapshot)
 			if isDependencyError(err) {
@@ -4131,7 +4982,10 @@ func (s *service) ControllerModifyVolume(
 	// Parse volume ID
 	volName, exportID, accessZone, clusterName, err := id.ParseNormalizedVolumeID(ctx, csiVolID)
 	if err != nil {
-		err = status.Errorf(codes.NotFound, "invalid volume ID format: %s", err.Error())
+		// A malformed/unparseable volume handle is an invalid request, not a missing
+		// resource (ER FR-9.1, snapshot-ER model); warn for operator diagnostics.
+		logInvalidVolumeHandle(ctx, "controller_modify", csiVolID, err)
+		err = status.Errorf(codes.InvalidArgument, "invalid volume ID format: %s", err.Error())
 		return nil, err
 	}
 
@@ -4160,15 +5014,13 @@ func (s *service) ControllerModifyVolume(
 	}
 
 	// Detect directory-backed mode using volume ID provisioning mode
-	isiPath := isiConfig.IsiPath
 	_, _, _, _, provisioningMode, parseErr := id.ParseVolumeIDWithMode(ctx, csiVolID)
 	directoryBacked := (provisioningMode == id.ProvisioningModeDirectory)
 
 	// Get export to determine the actual export path for fallback detection
 	export, err := isiConfig.isiSvc.GetExportByIDWithZone(ctx, exportID, accessZone)
-	if err != nil {
-		err = status.Errorf(codes.NotFound, "export '%d' not found in access zone '%s': %v", exportID, accessZone, err)
-		return nil, err
+	if err != nil || export == nil {
+		return nil, exportLookupError(err, exportID, accessZone)
 	}
 
 	exportPath := ""
@@ -4178,10 +5030,7 @@ func (s *service) ControllerModifyVolume(
 
 	detectionMethod := "volumeID"
 	if parseErr != nil || provisioningMode == "" {
-		// Fallback: For directory-backed volumes, the export path is the shared export (parent directory)
-		// For export-backed volumes, the export path contains the volume name as the last component
-		expectedVolumePath := isilonfs.GetPathForVolume(isiPath, volName)
-		directoryBacked = (exportPath != expectedVolumePath)
+		directoryBacked = isDirectoryBackedExport(exportPath, volName)
 		detectionMethod = "pathComparison"
 		if parseErr != nil {
 			csmlog.WithContext(ctx).Debugf("Failed to parse volume ID with mode: %v, using path-based detection", parseErr)
@@ -4197,25 +5046,36 @@ func (s *service) ControllerModifyVolume(
 		}).Info("Directory-backed volume detected in ControllerModifyVolume")
 	}
 
+	// Resolve the zone-scoped quota mode (per-cluster flag x APIVersion). The
+	// unsupported true+<27 cell is rejected before any SDK call (ER FR-4.4).
+	quotaZoneMode, quotaModeErr := s.resolveQuotaZoneMode(isiConfig, isiConfig.isiSvc.oneFSAPIVersion())
+	if quotaModeErr != nil {
+		return nil, quotaModeErr
+	}
+	// Case 4-empty guard: reject before any SDK call when the target zone is missing
+	// on the zone-scoped path (ER FR-5).
+	if err := validateResolvedZone(quotaZoneMode, accessZone); err != nil {
+		return nil, err
+	}
+
 	// Get the current quota: directory-backed uses path-based lookup, export-backed uses export description
 	var quota isi.Quota
 	if directoryBacked {
 		// For directory-backed volumes, the quota is on the subdirectory, not the shared export
 		volumePath := isilonfs.GetPathForVolume(exportPath, volName)
 		csmlog.WithContext(ctx).Debugf("attempting to get quota for directory-backed volume at path '%s'", volumePath)
-		quota, err = isiConfig.isiSvc.GetQuotaByPath(ctx, volumePath)
+		quota, err = isiConfig.isiSvc.GetQuotaByPath(ctx, volumePath, accessZone, quotaZoneMode)
 	} else {
-		quota, err = isiConfig.isiSvc.GetVolumeQuota(ctx, volName, exportID, accessZone)
+		quota, err = isiConfig.isiSvc.GetVolumeQuota(ctx, volName, exportID, accessZone, quotaZoneMode)
 	}
 
 	if err != nil {
-		err = status.Errorf(codes.NotFound, "volume not found or quota does not exist: %s", err.Error())
-		return nil, err
+		return nil, quotaOpError(ctx, err, "volume modification", quotaOperationModify, accessZone, quotaZoneMode)
 	}
 
 	if quota == nil {
-		err = status.Errorf(codes.NotFound, "volume not found, quota is nil for volume: %s", volName)
-		return nil, err
+		return nil, quotaOpError(ctx,
+			fmt.Errorf("No quota set on the volume '%s'", volName), "volume modification", quotaOperationModify, accessZone, quotaZoneMode)
 	}
 
 	// Validate mutable_parameters is not empty
@@ -4280,7 +5140,7 @@ func (s *service) ControllerModifyVolume(
 	}
 
 	// Modify the quota using isiService
-	if err = isiConfig.isiSvc.ModifyQuota(ctx, quota.ID, params); err != nil {
+	if err = isiConfig.isiSvc.ModifyQuota(ctx, quota.ID, params, accessZone, quotaZoneMode); err != nil {
 		err = status.Errorf(codes.Internal, "failed to modify volume quota: %s", err.Error())
 		return nil, err
 	}

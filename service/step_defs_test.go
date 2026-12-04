@@ -1908,6 +1908,12 @@ func (f *feature) iCallNodePublishVolume() error {
 	} else {
 		fmt.Printf("NodePublishVolume completed successfully\n")
 	}
+	// The gofsutil mock does not record the file system type; the kernel reports an NFS mount as nfs.
+	for i, m := range gofsutil.GOFSMockMounts {
+		if m.Type == "" && strings.Contains(m.Device, ":/") {
+			gofsutil.GOFSMockMounts[i].Type = "nfs"
+		}
+	}
 	return nil
 }
 
@@ -1946,9 +1952,10 @@ func (f *feature) getNodePublishVolumeRequest() error {
 		req.TargetPath = datadir
 	}
 	attributes := map[string]string{
-		"Name":       req.VolumeId,
-		"AccessZone": "",
-		"Path":       f.service.opts.Path + "/" + req.VolumeId,
+		"Name":           req.VolumeId,
+		"AccessZone":     "",
+		"Path":           f.service.opts.Path + "/" + req.VolumeId,
+		AzServiceIPParam: "10.0.0.1",
 	}
 	req.VolumeContext = attributes
 
@@ -2893,7 +2900,7 @@ func (f *feature) iCallBeforeServe() error {
 
 func (f *feature) iCallCreateQuotaInIsiServiceWithSizeInBytes(softLimit, advisoryLimit, softgraceprd string, sizeinBytes int) error {
 	clusterConfig := f.service.getIsilonClusterConfig(clusterName1)
-	_, f.err = clusterConfig.isiSvc.CreateQuota(context.Background(), f.service.opts.Path, "volume1", softLimit, advisoryLimit, softgraceprd, int64(sizeinBytes), true)
+	_, f.err = clusterConfig.isiSvc.CreateQuota(context.Background(), f.service.opts.Path, "volume1", softLimit, advisoryLimit, softgraceprd, int64(sizeinBytes), true, "System", quotaModeV1NonZone)
 	return nil
 }
 
@@ -2901,7 +2908,7 @@ func (f *feature) iCallGetExportRelatedFunctionsInIsiService() error {
 	clusterConfig := f.service.getIsilonClusterConfig(clusterName1)
 	_, f.err = clusterConfig.isiSvc.GetExports(context.Background())
 	_, f.err = clusterConfig.isiSvc.GetExportByIDWithZone(context.Background(), 557, "System")
-	f.err = clusterConfig.isiSvc.DeleteQuotaByExportIDWithZone(context.Background(), "volume1", 557, "System")
+	f.err = clusterConfig.isiSvc.DeleteQuotaByExportIDWithZone(context.Background(), "volume1", 557, "System", quotaModeV1NonZone)
 	_, _, f.err = clusterConfig.isiSvc.GetExportsWithLimit(context.Background(), "2")
 	return nil
 }
@@ -4330,6 +4337,7 @@ func (f *feature) aDirectorybackedVolumeWithIDIsStagedAt(volID, stagingPath stri
 			"ClusterName":      "cluster1",
 			"AccessZone":       "System",
 			"ProvisioningMode": "directory",
+			"AzServiceIP":      "10.0.0.1",
 		},
 	}
 	return nil
@@ -4351,17 +4359,23 @@ func (f *feature) theTargetPathIs(targetPath string) error {
 
 func (f *feature) iCallNodePublishVolumeWithStagingPath() error {
 	oldGetVolByNameFunc := getVolByNameFunc
-	oldMountFunc := getMountFunc
+	oldBindMountFunc := bindMountFunc
+	oldGetMountsFunc := getGetMountsFunc
 	defer func() {
 		getVolByNameFunc = oldGetVolByNameFunc
-		getMountFunc = oldMountFunc
+		bindMountFunc = oldBindMountFunc
+		getGetMountsFunc = oldGetMountsFunc
 	}()
 	getVolByNameFunc = func(_ *service, _ context.Context, _, _ string, _ *IsilonClusterConfig) (isi.Volume, error) {
 		return nil, nil
 	}
-	getMountFunc = func() func(ctx context.Context, source, target, fsType string, opts ...string) error {
-		return func(_ context.Context, _, _, _ string, _ ...string) error { return nil }
-	}
+	table := newFakeMountTable(gofsutil.Info{
+		Device: "10.0.0.1:" + f.nodePublishVolumeRequest.VolumeContext["SharedExportPath"] + "/" + f.nodePublishVolumeRequest.VolumeContext["DirectoryPath"],
+		Path:   f.nodePublishVolumeRequest.StagingTargetPath,
+		Type:   "nfs",
+	})
+	getGetMountsFunc = func() func(context.Context) ([]gofsutil.Info, error) { return table.list }
+	bindMountFunc = table.bind
 	_, f.err = f.service.NodePublishVolume(context.Background(), f.nodePublishVolumeRequest)
 	if f.err != nil {
 		csmlog.Infof("NodePublishVolume call failed: %s\n", f.err.Error())

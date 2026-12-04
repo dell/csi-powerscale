@@ -13,7 +13,6 @@
 # some arguments that must be supplied
 ARG GOIMAGE
 ARG BASEIMAGE
-ARG VERSION="2.18.0"
 
 # Stage to build the driver
 FROM $GOIMAGE as builder
@@ -28,6 +27,7 @@ RUN make build-binary IMAGE_VERSION=$VERSION
 # Stage to build the driver image
 FROM $BASEIMAGE AS final
 ARG VERSION
+ARG RELEASE
 
 # copy in the driver
 COPY --from=builder /go/src/csi-isilon /
@@ -38,7 +38,7 @@ LABEL vendor="Dell Technologies" \
     name="csi-isilon" \
     summary="CSI Driver for Dell EMC PowerScale" \
     description="CSI Driver for provisioning persistent storage from Dell EMC PowerScale" \
-    release="1.18.0" \
+    release=$RELEASE \
     version=$VERSION \
     license="Apache-2.0"
 

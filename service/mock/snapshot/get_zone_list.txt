@@ -1,0 +1,17 @@
+{
+"zones" :
+[
+{
+"id" : "System",
+"name" : "System",
+"path" : "/ifs",
+"zone_id" : 1
+},
+{
+"id" : "tenant-a",
+"name" : "tenant-a",
+"path" : "/ifs/tenant-a",
+"zone_id" : 2
+}
+]
+}

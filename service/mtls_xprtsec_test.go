@@ -43,7 +43,7 @@ func TestResolveXprtsec(t *testing.T) {
 			name:                 "None mode uses cluster default",
 			nfsTransportSecurity: constants.NFSTransportSecurityNone,
 			expectedXprtsec:      "",
-			description:          "Should use the legacy export path for plaintext NFS",
+			description:          "Should omit xprtsec so the PowerScale cluster default applies",
 		},
 		{
 			name:                 "Empty string returns empty",
@@ -113,7 +113,7 @@ func TestResolveXprtsecDefenseInDepth(t *testing.T) {
 			name:                 "None uses the cluster default export path",
 			nfsTransportSecurity: "none",
 			expectedXprtsec:      "",
-			securityLevel:        "Lowest - Plaintext NFS without an explicit xprtsec policy",
+			securityLevel:        "No export-level xprtsec policy - PowerScale cluster default applies",
 		},
 	}
 

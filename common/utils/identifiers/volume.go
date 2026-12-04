@@ -41,20 +41,62 @@ func GetNormalizedVolumeID(ctx context.Context, volName string, exportID int, ac
 	return volID
 }
 
+// Reasons reported by InvalidVolumeIDError.
+const (
+	// InvalidVolumeIDReasonTokenCount: the handle has fewer than the 3 mandatory tokens.
+	InvalidVolumeIDReasonTokenCount = "malformed_token_count"
+	// InvalidVolumeIDReasonEmptyExportID: the export ID token is empty.
+	InvalidVolumeIDReasonEmptyExportID = "empty_export_id"
+	// InvalidVolumeIDReasonNonNumericExportID: the export ID token is not an integer.
+	InvalidVolumeIDReasonNonNumericExportID = "non_numeric_export_id"
+	// InvalidVolumeIDReasonNegativeExportID: the export ID token is a negative integer.
+	InvalidVolumeIDReasonNegativeExportID = "negative_export_id"
+)
+
+// InvalidVolumeIDError is returned by ParseNormalizedVolumeID when a volume handle is
+// malformed. It names the offending handle field and a stable machine-readable reason so
+// callers can return codes.InvalidArgument and emit a structured warning without
+// exposing anything beyond the handle the caller itself supplied.
+type InvalidVolumeIDError struct {
+	// VolumeID is the handle as supplied by the caller.
+	VolumeID string
+	// Field is the handle field that is invalid ("volume_id" or "export_id").
+	Field string
+	// Reason is one of the InvalidVolumeIDReason* constants.
+	Reason string
+	// Value is the offending token when the failure is token-specific.
+	Value string
+}
+
+// Error implements error. The token-count message is unchanged from earlier releases.
+func (e *InvalidVolumeIDError) Error() string {
+	if e.Reason == InvalidVolumeIDReasonTokenCount {
+		return fmt.Sprintf("volume ID '%s' cannot be split into tokens", e.VolumeID)
+	}
+	return fmt.Sprintf("volume ID '%s' has an invalid %s '%s': %s", e.VolumeID, e.Field, e.Value, e.Reason)
+}
+
 // ParseNormalizedVolumeID parses the volume ID(using VolumeIDSeparator) to extract the volume name, export ID, access zone and cluster name(optional) that make up the volume ID
 // e.g. k8s-e89c9d089e=_=_=19=_=_=csi0zone => k8s-e89c9d089e, 19, csi0zone, ""
 // e.g. k8s-e89c9d089e=_=_=19=_=_=csi0zone=_=_=cluster1 => k8s-e89c9d089e, 19, csi0zone, cluster1
+// A malformed handle yields an *InvalidVolumeIDError.
 func ParseNormalizedVolumeID(ctx context.Context, volID string) (string, int, string, string, error) {
 	tokens := strings.Split(volID, VolumeIDSeparator)
 	if len(tokens) < 3 {
-		return "", 0, "", "", fmt.Errorf("volume ID '%s' cannot be split into tokens", volID)
+		return "", 0, "", "", &InvalidVolumeIDError{VolumeID: volID, Field: "volume_id", Reason: InvalidVolumeIDReasonTokenCount}
 	}
 
 	volumeName := tokens[0]
 
+	if strings.TrimSpace(tokens[1]) == "" {
+		return "", 0, "", "", &InvalidVolumeIDError{VolumeID: volID, Field: "export_id", Reason: InvalidVolumeIDReasonEmptyExportID, Value: tokens[1]}
+	}
 	exportID, err := strconv.Atoi(tokens[1])
 	if err != nil {
-		return "", 0, "", "", err
+		return "", 0, "", "", &InvalidVolumeIDError{VolumeID: volID, Field: "export_id", Reason: InvalidVolumeIDReasonNonNumericExportID, Value: tokens[1]}
+	}
+	if exportID < 0 {
+		return "", 0, "", "", &InvalidVolumeIDError{VolumeID: volID, Field: "export_id", Reason: InvalidVolumeIDReasonNegativeExportID, Value: tokens[1]}
 	}
 
 	accessZone := tokens[2]

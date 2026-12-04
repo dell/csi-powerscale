@@ -31,6 +31,7 @@ export X_CSI_MODE=""
 export X_CSI_ISI_CONFIG_PATH=`pwd`/config
 export X_CSI_ISI_ACCESS_ZONE="integration-test-zone"
 export X_CSI_ISI_AZ_SERVICE_IP="1.2.3.4"
+export RUN_ZONE_SCOPED_INTEGRATION="false"
 
 # Variables for using tests
 export CSI_ENDPOINT=`pwd`/unix_sock

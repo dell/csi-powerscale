@@ -15,6 +15,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path"
 	"strconv"
@@ -581,8 +582,9 @@ func (svc *isiService) ExportVolumeWithZone(ctx context.Context, isiPath, volNam
 //   - "" (empty): Use cluster default (backward compatible, usually "none:tls:mtls")
 //   - "mtls": mTLS-only export (defense-in-depth security)
 //   - "tls": TLS-only export (no plaintext, no mTLS)
-//   - "none": Plaintext-only export
 //   - "tls:mtls": TLS or mTLS (no plaintext)
+//
+// NFSTransportSecurity "none" maps to ""; PowerScale applies the cluster default.
 //
 // Requires OneFS 9.16.0+ (PAPI v27) for xprtsec support.
 // On older OneFS versions, xprtsec is ignored and cluster default is used.
@@ -620,8 +622,8 @@ func (svc *isiService) ExportVolumeWithZoneAndXprtsec(ctx context.Context, isiPa
 	return exportID, nil
 }
 
-func (svc *isiService) CreateQuota(ctx context.Context, path, volName, softLimit, advisoryLimit, softGracePrd string, sizeInBytes int64, quotaEnabled bool) (string, error) {
-	csmlog.WithContext(ctx).Debugf("begin to create quota for '%s', size '%d', quota enabled: '%t'", volName, sizeInBytes, quotaEnabled)
+func (svc *isiService) CreateQuota(ctx context.Context, path, volName, softLimit, advisoryLimit, softGracePrd string, sizeInBytes int64, quotaEnabled bool, accessZone string, mode quotaMode) (string, error) {
+	csmlog.WithContext(ctx).Debugf("begin to create quota for '%s', size '%d', quota enabled: '%t', targetZone: '%s', quotaMode: '%s'", volName, sizeInBytes, quotaEnabled, accessZone, mode)
 	var softi, advisoryi int64
 	var err error
 	var softlimitInt, advisoryLimitInt, softGracePrdInt int64
@@ -676,11 +678,18 @@ func (svc *isiService) CreateQuota(ctx context.Context, path, volName, softLimit
 		// The actual quota request is still attempted after skipping the admin-only license check.
 		var quotaID string
 		var err error
-		if quotaID, err = svc.client.CreateQuotaWithPath(ctx, path, true, sizeInBytes, softlimitInt, advisoryLimitInt, softGracePrdInt); err != nil {
+		if mode.usesV27() {
+			quotaID, err = svc.client.CreateQuotaWithPathAndZone(ctx, path, wireZone(mode, accessZone), true, sizeInBytes, softlimitInt, advisoryLimitInt, softGracePrdInt)
+		} else {
+			quotaID, err = svc.client.CreateQuotaWithPath(ctx, path, true, sizeInBytes, softlimitInt, advisoryLimitInt, softGracePrdInt)
+		}
+		if err != nil {
+			csmlog.WithContext(ctx).Errorf("quota creation failed for path '%s', targetZone: '%s', quotaMode: '%s': %v", path, accessZone, mode, err)
 			return "", fmt.Errorf("quota creation failed: '%w'", err)
 		}
 
-		csmlog.WithContext(ctx).Infof("quota set to: %d on directory: '%s'", sizeInBytes, volName)
+		csmlog.WithContext(ctx).Infof("quota set to: %d on directory: '%s', targetZone: '%s', quotaMode: '%s'", sizeInBytes, volName, accessZone, mode)
+		logQuotaSuccess(ctx, quotaEventCreated, quotaOperationCreate, accessZone, mode, svc.oneFSAPIVersion())
 
 		return quotaID, nil
 	}
@@ -690,7 +699,18 @@ func (svc *isiService) CreateQuota(ctx context.Context, path, volName, softLimit
 	return "", nil
 }
 
-func (svc *isiService) DeleteQuotaByExportIDWithZone(ctx context.Context, volName string, exportID int, accessZone string) error {
+// DeleteQuotaByExportIDWithZone clears the quota recorded in the export description
+// (CSI_QUOTA_ID marker). An export without the marker is treated as having no quota.
+func (svc *isiService) DeleteQuotaByExportIDWithZone(ctx context.Context, volName string, exportID int, accessZone string, mode quotaMode) error {
+	return svc.DeleteQuotaByExportIDWithZoneFallback(ctx, volName, exportID, accessZone, mode, false)
+}
+
+// DeleteQuotaByExportIDWithZoneFallback is DeleteQuotaByExportIDWithZone with an optional
+// zone-scoped lookup by the export path when the export carries no CSI_QUOTA_ID marker
+// (a brownfield export adopted as a static PV, ER AC-007). The path probe is only
+// requested when the driver manages quotas (QuotaEnabled): a volume that never had a
+// quota must not trigger a quota API call, which a zone without quota capability rejects.
+func (svc *isiService) DeleteQuotaByExportIDWithZoneFallback(ctx context.Context, volName string, exportID int, accessZone string, mode quotaMode, pathFallback bool) error {
 	csmlog.WithContext(ctx).Debugf("begin to delete quota for volume name : '%s', export ID : '%d'", volName, exportID)
 
 	var export isi.Export
@@ -707,23 +727,87 @@ func (svc *isiService) DeleteQuotaByExportIDWithZone(ctx context.Context, volNam
 		quotaID, _ = isilonfs.GetQuotaIDFromDescription(ctx, export)
 
 		if quotaID == "" {
-			csmlog.WithContext(ctx).Debugf("No quota set on the volume, skip deleting quota")
-			return nil
+			// No CSI_QUOTA_ID marker: a brownfield / manually-created export adopted
+			// as a static PV (ER AC-007). Fall back to a zone-scoped path lookup so an
+			// existing quota at the volume's directory is cleared on delete instead of
+			// being silently left behind. A genuine no-quota volume still short-circuits
+			// to a no-op here because the path lookup returns not-found. A capability
+			// rejection (zone without quota support) is returned to the caller, not hidden.
+			if !pathFallback {
+				csmlog.WithContext(ctx).Debugf("No quota set on the volume, skip deleting quota")
+				return nil
+			}
+			csmlog.WithContext(ctx).Debugf("export '%d' for volume '%s' has no CSI_QUOTA_ID marker; falling back to path-based quota lookup for deletion", exportID, volName)
+			if export.Paths != nil && len(*export.Paths) > 0 {
+				volumePath := (*export.Paths)[0]
+				quota, perr := svc.GetQuotaByPath(ctx, volumePath, accessZone, mode)
+				if perr != nil {
+					if isQuotaNotFoundErr(perr) {
+						csmlog.WithContext(ctx).Debugf("No quota set on the volume, skip deleting quota")
+						return nil
+					}
+					return perr
+				}
+				if quota != nil {
+					quotaID = quota.ID
+				}
+			}
+			if quotaID == "" {
+				csmlog.WithContext(ctx).Debugf("No quota set on the volume, skip deleting quota")
+				return nil
+			}
 		}
 
-		csmlog.WithContext(ctx).Debugf("deleting quota with id '%s' for path '%s'", quotaID, volName)
+		csmlog.WithContext(ctx).Debugf("deleting quota with id '%s' for path '%s' (zone mode: %s)", quotaID, volName, mode)
 
-		if err = svc.client.ClearQuotaByID(ctx, quotaID); err != nil {
-			return err
+		if mode.usesV27() {
+			err = svc.client.ClearQuotaByIDWithZone(ctx, quotaID, wireZone(mode, accessZone))
+		} else {
+			err = svc.client.ClearQuotaByID(ctx, quotaID)
 		}
+		if err != nil {
+			return svc.clearQuotaAtExportPath(ctx, export, quotaID, accessZone, mode, pathFallback, err)
+		}
+		logQuotaSuccess(ctx, quotaEventDeleted, quotaOperationDelete, accessZone, mode, svc.oneFSAPIVersion())
 
 	}
 
 	return nil
 }
 
-func (svc *isiService) GetVolumeQuota(ctx context.Context, volName string, exportID int, accessZone string) (isi.Quota, error) {
-	csmlog.WithContext(ctx).Debugf("begin to get quota for volume name : '%s', export ID : '%d'", volName, exportID)
+// clearQuotaAtExportPath handles a failed clear of the quota ID recorded in the export
+// description. A 404 means that ID names no quota: it was deleted out of band, or the
+// marker is stale or malformed. When quota management is on (pathFallback) the volume's own
+// quota may still exist at the export path, and leaving it would orphan the quota and the
+// directory while DeleteVolume reports success, so it is looked up by the exact export path
+// in the same zone scope and cleared. A quota at any other path is never touched. When no
+// quota exists at the path, or the failure is not a 404, the original error is returned so
+// the caller keeps its idempotent 404 handling or reports the failure.
+func (svc *isiService) clearQuotaAtExportPath(ctx context.Context, export isi.Export, markerID, accessZone string, mode quotaMode, pathFallback bool, clearErr error) error {
+	var jsonErr *api.JSONError
+	if !pathFallback || !errors.As(clearErr, &jsonErr) || jsonErr.StatusCode != 404 || export == nil || export.Paths == nil || len(*export.Paths) == 0 {
+		return clearErr
+	}
+	exportPath := (*export.Paths)[0]
+	quota, perr := svc.GetQuotaByPath(ctx, exportPath, accessZone, mode)
+	if perr != nil || quota == nil || quota.ID == "" || quota.ID == markerID || path.Clean(quota.Path) != path.Clean(exportPath) {
+		return clearErr
+	}
+	csmlog.WithContext(ctx).Warnf("export marker quota ID '%s' does not exist; clearing the volume's own quota '%s' found at '%s'", markerID, quota.ID, exportPath)
+	var err error
+	if mode.usesV27() {
+		err = svc.client.ClearQuotaByIDWithZone(ctx, quota.ID, wireZone(mode, accessZone))
+	} else {
+		err = svc.client.ClearQuotaByID(ctx, quota.ID)
+	}
+	if err == nil {
+		logQuotaSuccess(ctx, quotaEventDeleted, quotaOperationDelete, accessZone, mode, svc.oneFSAPIVersion())
+	}
+	return err
+}
+
+func (svc *isiService) GetVolumeQuota(ctx context.Context, volName string, exportID int, accessZone string, mode quotaMode) (isi.Quota, error) {
+	csmlog.WithContext(ctx).Debugf("begin to get quota for volume name : '%s', export ID : '%d', targetZone: '%s', quotaMode: '%s'", volName, exportID, accessZone, mode)
 
 	var export isi.Export
 	var err error
@@ -739,11 +823,37 @@ func (svc *isiService) GetVolumeQuota(ctx context.Context, volName string, expor
 		quotaID, err = isilonfs.GetQuotaIDFromDescription(ctx, export)
 
 		if quotaID == "" {
+			// No CSI_QUOTA_ID marker in the export description. This is the normal
+			// case for a brownfield / manually-created export adopted as a static PV
+			// (ER AC-007): the quota exists on OneFS at the volume's directory but the
+			// driver never stamped the marker. Fall back to a zone-scoped lookup by
+			// path — the same mechanism directory-backed volumes use — so the existing
+			// quota is discovered and remains manageable instead of being reported as
+			// absent. The lookup is zone-scoped on the v27-zone path, so it cannot
+			// disclose a same-path quota from another zone (Req-SEC-I-2/I-3).
+			csmlog.WithContext(ctx).Debugf("export '%d' for volume '%s' has no CSI_QUOTA_ID marker; falling back to path-based quota lookup", exportID, volName)
+			if export.Paths != nil && len(*export.Paths) > 0 {
+				volumePath := (*export.Paths)[0]
+				if quota, perr := svc.GetQuotaByPath(ctx, volumePath, accessZone, mode); perr == nil && quota != nil {
+					return quota, nil
+				} else if perr != nil {
+					// Preserve a capability/transient backend condition (e.g. zone not
+					// quota-aware, PAPI timeout) so the caller can classify it, rather
+					// than masking it as a plain "no quota set" not-found.
+					if isZoneQuotaCapabilityErr(perr) {
+						return nil, perr
+					}
+					csmlog.WithContext(ctx).Debugf("no quota found by path '%s' for volume '%s': %v", volumePath, volName, perr)
+				}
+			}
 			csmlog.WithContext(ctx).Debugf("No quota set on the volume")
 			return nil, fmt.Errorf("failed to get quota: No quota set on the volume '%s'", volName)
 		}
 
-		csmlog.WithContext(ctx).Debugf("get quota by id '%s'", quotaID)
+		csmlog.WithContext(ctx).Debugf("get quota by id '%s' (zone mode: %s)", quotaID, mode)
+		if mode.usesV27() {
+			return svc.client.GetQuotaByIDWithZone(ctx, quotaID, wireZone(mode, accessZone))
+		}
 		return svc.client.GetQuotaByID(ctx, quotaID)
 
 	}
@@ -751,11 +861,19 @@ func (svc *isiService) GetVolumeQuota(ctx context.Context, volName string, expor
 	return nil, fmt.Errorf("failed to get quota for volume '%s'", volName)
 }
 
-// GetQuotaByPath retrieves quota information by directory path (for directory-backed volumes)
-func (svc *isiService) GetQuotaByPath(ctx context.Context, volumePath string) (isi.Quota, error) {
-	csmlog.WithContext(ctx).Debugf("begin to get quota for path: '%s'", volumePath)
+// GetQuotaByPath retrieves quota information by directory path (for directory-backed volumes).
+// On the zone-scoped path it uses the v27 zone-aware lookup so a same-path quota in another
+// zone is not returned; otherwise it preserves the existing non-zone behavior per the matrix.
+func (svc *isiService) GetQuotaByPath(ctx context.Context, volumePath, accessZone string, mode quotaMode) (isi.Quota, error) {
+	csmlog.WithContext(ctx).Debugf("begin to get quota for path: '%s' (zone mode: %s)", volumePath, mode)
 
-	quota, err := svc.client.GetQuotaWithPath(ctx, volumePath)
+	var quota isi.Quota
+	var err error
+	if mode.usesV27() {
+		quota, err = svc.client.GetQuotaWithPathAndZone(ctx, volumePath, wireZone(mode, accessZone))
+	} else {
+		quota, err = svc.client.GetQuotaWithPath(ctx, volumePath)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to get quota for path '%s': %w", volumePath, err)
 	}
@@ -764,28 +882,42 @@ func (svc *isiService) GetQuotaByPath(ctx context.Context, volumePath string) (i
 }
 
 func (svc *isiService) UpdateQuotaSize(ctx context.Context, quotaID string, hardLimitSize int64,
-	softLimitSize, advisoryLimitSize, softGracePrd int64,
+	softLimitSize, advisoryLimitSize, softGracePrd int64, accessZone string, mode quotaMode,
 ) error {
-	csmlog.WithContext(ctx).Debugf("begin updating quota '%s' with hard limit '%d'", quotaID, hardLimitSize)
+	csmlog.WithContext(ctx).Debugf("begin updating quota '%s' with hard limit '%d' (zone mode: %s)", quotaID, hardLimitSize, mode)
 
-	if err := svc.client.UpdateQuotaSizeByID(ctx, quotaID, hardLimitSize, softLimitSize, advisoryLimitSize, softGracePrd); err != nil {
+	var err error
+	if mode.usesV27() {
+		err = svc.client.UpdateQuotaSizeByIDWithZone(ctx, quotaID, wireZone(mode, accessZone), hardLimitSize, softLimitSize, advisoryLimitSize, softGracePrd)
+	} else {
+		err = svc.client.UpdateQuotaSizeByID(ctx, quotaID, hardLimitSize, softLimitSize, advisoryLimitSize, softGracePrd)
+	}
+	if err != nil {
 		csmlog.WithContext(ctx).Errorf("update quota hard limit failed for '%s': '%s'", quotaID, err.Error())
 		return err
 	}
 
+	logQuotaSuccess(ctx, quotaEventUpdated, quotaOperationUpdate, accessZone, mode, svc.oneFSAPIVersion())
 	return nil
 }
 
 // ModifyQuota modifies specific quota parameters using PATCH (CSI 1.12 ControllerModifyVolume)
 // params is a map of parameter names to values (e.g., {"AdvisoryLimit": 1073741824})
 // Only the specified parameters are modified; others remain unchanged
-func (svc *isiService) ModifyQuota(ctx context.Context, quotaID string, params map[string]interface{}) error {
-	csmlog.WithContext(ctx).Debugf("modifying quota by id '%s' with params: %v", quotaID, params)
+func (svc *isiService) ModifyQuota(ctx context.Context, quotaID string, params map[string]interface{}, accessZone string, mode quotaMode) error {
+	csmlog.WithContext(ctx).Debugf("modifying quota by id '%s' with params: %v (zone mode: %s)", quotaID, params, mode)
 
-	if err := svc.client.ModifyQuotaByID(ctx, quotaID, params); err != nil {
+	var err error
+	if mode.usesV27() {
+		err = svc.client.UpdateQuotaThresholdsByIDWithZone(ctx, quotaID, wireZone(mode, accessZone), params)
+	} else {
+		err = svc.client.ModifyQuotaByID(ctx, quotaID, params)
+	}
+	if err != nil {
 		return fmt.Errorf("failed to modify quota '%s', error: '%s'", quotaID, err.Error())
 	}
 
+	logQuotaSuccess(ctx, quotaEventModified, quotaOperationModify, accessZone, mode, svc.oneFSAPIVersion())
 	return nil
 }
 
@@ -797,6 +929,29 @@ func (svc *isiService) UnexportByIDWithZone(ctx context.Context, exportID int, a
 	}
 
 	return nil
+}
+
+// GetExportsWithZone returns every NFS export of the given access zone, following
+// resume tokens until the listing is complete.
+func (svc *isiService) GetExportsWithZone(ctx context.Context, accessZone string) (isi.ExportList, error) {
+	csmlog.WithContext(ctx).Debugf("begin getting exports in access zone '%s'", accessZone)
+	resp, err := svc.client.GetExportsWithParams(ctx, api.OrderedValues{{[]byte("zone"), []byte(accessZone)}})
+	var exports isi.ExportList
+	for err == nil && resp != nil {
+		exports = append(exports, resp.Exports...)
+		if resp.Resume == "" {
+			return exports, nil
+		}
+		// The resume token carries the original query context. OneFS rejects
+		// additional query parameters on continuation requests.
+		resp, err = svc.client.GetExportsWithParams(ctx, api.OrderedValues{
+			{[]byte("resume"), []byte(resp.Resume)},
+		})
+	}
+	if err != nil {
+		return nil, err
+	}
+	return exports, nil
 }
 
 func (svc *isiService) GetExportsWithParams(ctx context.Context, params api.OrderedValues) (isi.Exports, error) {
@@ -820,18 +975,26 @@ func (svc *isiService) DeleteVolume(ctx context.Context, isiPath, volName string
 	return nil
 }
 
-func (svc *isiService) ClearQuotaByID(ctx context.Context, quotaID string) error {
+func (svc *isiService) ClearQuotaByID(ctx context.Context, quotaID, accessZone string, mode quotaMode) error {
 	if quotaID != "" {
-		if err := svc.client.ClearQuotaByID(ctx, quotaID); err != nil {
+		var err error
+		if mode.usesV27() {
+			err = svc.client.ClearQuotaByIDWithZone(ctx, quotaID, wireZone(mode, accessZone))
+		} else {
+			err = svc.client.ClearQuotaByID(ctx, quotaID)
+		}
+		if err != nil {
 			return fmt.Errorf("failed to clear quota for '%s' : '%v'", quotaID, err)
 		}
+		logQuotaSuccess(ctx, quotaEventDeleted, quotaOperationDelete, accessZone, mode, svc.oneFSAPIVersion())
 	}
 	return nil
 }
 
 func (svc *isiService) TestConnection(ctx context.Context) error {
 	csmlog.WithContext(ctx).Debugf("test connection client, user name : '%s'", svc.client.API.User())
-	if _, err := svc.client.GetClusterConfig(ctx); err != nil {
+	_, err := svc.client.GetClusterConfig(ctx)
+	if err != nil {
 		csmlog.WithContext(ctx).Errorf("error encountered, test connection failed : '%v'", err)
 		return err
 	}
@@ -1477,6 +1640,147 @@ func (svc *isiService) GetSnapshot(ctx context.Context, identity string) (isi.Sn
 	return snapshot, nil
 }
 
+// GetSnapshotWithZone gets a snapshot by ID or name in the given access zone through
+// the OneFS PAPI v27 zone-aware snapshot endpoint. When accessZone is empty, it queries
+// the v27 endpoint without passing the zone query parameter.
+func (svc *isiService) GetSnapshotWithZone(ctx context.Context, identity, accessZone string) (isi.Snapshot, error) {
+	csmlog.WithContext(ctx).Debugf("begin getting snapshot with id|name '%s' via v27 in access zone '%s' for Isilon", identity, accessZone)
+	snapshot, err := svc.client.GetIsiSnapshotWithZone(ctx, identity, accessZone)
+	if err != nil {
+		csmlog.WithContext(ctx).Errorf("failed to get snapshot '%s' via v27 in access zone '%s': '%s'", identity, accessZone, err.Error())
+		return nil, err
+	}
+	return snapshot, nil
+}
+
+// GetSnapshotsWithZone lists the snapshots in the given access zone through the
+// OneFS PAPI v27 zone-aware snapshot endpoint, following resume tokens. When accessZone
+// is empty, it queries the v27 endpoint without passing the zone query parameter.
+func (svc *isiService) GetSnapshotsWithZone(ctx context.Context, accessZone string) (isi.SnapshotList, error) {
+	csmlog.WithContext(ctx).Debugf("begin getting all the snapshots via v27 in access zone '%s' for Isilon", accessZone)
+	snapshots, err := svc.client.GetIsiSnapshotsWithZone(ctx, accessZone)
+	if err != nil {
+		csmlog.WithContext(ctx).Errorf("failed to get snapshots via v27 in access zone '%s': '%s'", accessZone, err.Error())
+		return nil, err
+	}
+	return snapshots, nil
+}
+
+// CreateSnapshotWithZone creates a snapshot of path in the given access zone through
+// the OneFS PAPI v27 zone-aware snapshot endpoint. When accessZone is empty, it creates
+// via the v27 endpoint without passing the zone query parameter.
+func (svc *isiService) CreateSnapshotWithZone(ctx context.Context, path, snapshotName, accessZone string) (isi.Snapshot, error) {
+	csmlog.WithContext(ctx).Debugf("begin to create snapshot '%s' via v27 in access zone '%s'", snapshotName, accessZone)
+	snapshot, err := svc.client.CreateIsiSnapshotWithZone(ctx, path, snapshotName, accessZone)
+	if err != nil {
+		csmlog.WithContext(ctx).Errorf("create snapshot failed via v27 in access zone '%s', '%s'", accessZone, err.Error())
+		return nil, err
+	}
+	return snapshot, nil
+}
+
+// DeleteSnapshotWithZone deletes the snapshot matching identity (ID or name) in the
+// given access zone through the OneFS PAPI v27 zone-aware snapshot endpoint. When accessZone
+// is empty, it deletes via the v27 endpoint without passing the zone query parameter.
+func (svc *isiService) DeleteSnapshotWithZone(ctx context.Context, identity, accessZone string) error {
+	csmlog.WithContext(ctx).Debugf("begin to delete snapshot '%s' via v27 in access zone '%s'", identity, accessZone)
+	if err := svc.client.RemoveIsiSnapshotWithZone(ctx, identity, accessZone); err != nil {
+		csmlog.WithContext(ctx).Errorf("delete snapshot failed via v27 in access zone '%s', '%s'", accessZone, err.Error())
+		return err
+	}
+	return nil
+}
+
+// GetSnapshotIsiPathWithZone returns the snapshot directory path of a snapshot in the
+// given access zone. It mirrors gopowerscale GetSnapshotIsiPath, looking the snapshot
+// up through the OneFS PAPI v27 zone-aware snapshot endpoint using queryZone, and resolving
+// the filesystem base path and real snapshot path using accessZone.
+func (svc *isiService) GetSnapshotIsiPathWithZone(ctx context.Context, isiPath, snapshotID, queryZone, accessZone string) (string, error) {
+	snapshot, err := svc.GetSnapshotWithZone(ctx, snapshotID, queryZone)
+	if err != nil {
+		return "", err
+	}
+	if snapshot == nil {
+		return "", fmt.Errorf("Snapshot doesn't exist for snapshot id: (%s) and query Zone (%s)", snapshotID, queryZone)
+	}
+
+	zone, err := svc.client.GetZoneByName(ctx, accessZone)
+	if err != nil {
+		return "", err
+	}
+	if zone == nil {
+		return "", fmt.Errorf("access zone '%s' not found", accessZone)
+	}
+
+	snapshotPath := path.Join(apiv1.GetRealVolumeSnapshotPathWithIsiPath(isiPath, zone.Path, snapshot.Name, accessZone), path.Base(snapshot.Path))
+	// When the isiPath is below the zone base path, strip the namespace prefix.
+	if zone.Path != isiPath {
+		parts := strings.SplitN(snapshotPath, "namespace", 2)
+		if len(parts) < 2 {
+			return "", fmt.Errorf("Snapshot doesn't exist for snapshot id: (%s)", snapshotID)
+		}
+		return parts[1], nil
+	}
+	return path.Join(zone.Path, ".snapshot", snapshot.Name, path.Base(snapshot.Path)), nil
+}
+
+// GetSnapshotSizeWithZone returns the total size of a snapshot folder in the given access
+// zone, looking the snapshot up through the OneFS PAPI v27 zone-aware snapshot endpoint using queryZone,
+// and measuring the snapshot folder in accessZone.
+// Like GetSnapshotSize, it returns 0 when the size cannot be determined.
+func (svc *isiService) GetSnapshotSizeWithZone(ctx context.Context, isiPath, name, queryZone, accessZone string) int64 {
+	csmlog.WithContext(ctx).Debugf("begin getting snapshot size with name '%s' in access zone '%s' (queryZone: '%s') for Isilon", name, accessZone, queryZone)
+	snapshot, err := svc.GetSnapshotWithZone(ctx, name, queryZone)
+	if err != nil || snapshot == nil {
+		csmlog.WithContext(ctx).Errorf("failed to get snapshot size for '%s' in query zone '%s': %v", name, queryZone, err)
+		return 0
+	}
+
+	folder, err := apiv1.GetIsiSnapshotFolderWithSize(ctx, svc.client.API, isiPath, name, path.Base(snapshot.Path), accessZone)
+	if err != nil {
+		csmlog.WithContext(ctx).Errorf("failed to get snapshot size '%s'", err.Error())
+		return 0
+	}
+
+	var totalSize int64
+	for _, attr := range folder.AttributeMap {
+		totalSize += attr.Size
+	}
+	return totalSize
+}
+
+// CopySnapshotWithZone copies a snapshot of the given access zone to a new volume. It
+// mirrors gopowerscale CopySnapshotWithIsiPath, looking the source snapshot up through
+// the OneFS PAPI v27 zone-aware snapshot endpoint using queryZone, and performing the namespace
+// copy in accessZone.
+func (svc *isiService) CopySnapshotWithZone(ctx context.Context, isiPath, snapshotSourceVolumeIsiPath string, srcSnapshotID int64, dstVolumeName, queryZone, accessZone string) (isi.Volume, error) {
+	csmlog.WithContext(ctx).Debugf("begin to copy snapshot '%d' in access zone '%s' (queryZone: '%s')", srcSnapshotID, accessZone, queryZone)
+	snapshot, err := svc.GetSnapshotWithZone(ctx, strconv.FormatInt(srcSnapshotID, 10), queryZone)
+	if err != nil {
+		return nil, err
+	}
+	if snapshot == nil {
+		return nil, fmt.Errorf("Snapshot doesn't exist: (%d)", srcSnapshotID)
+	}
+
+	resp, err := apiv1.CopyIsiSnapshotWithIsiPath(ctx, svc.client.API, isiPath, snapshotSourceVolumeIsiPath,
+		snapshot.Name, path.Base(snapshot.Path), dstVolumeName, accessZone)
+	// A failed copy returns a response with Success=false and per-file error details.
+	if resp != nil && !resp.Success && resp.Errors != nil {
+		var copyErrors strings.Builder
+		for _, e := range resp.Errors {
+			copyErrors.WriteString("Error Source = " + e.Source + ",Message = " + e.Message + ",Target = " + e.Target + " \n")
+		}
+		err = errors.New(copyErrors.String())
+	}
+	if err != nil {
+		csmlog.WithContext(ctx).Errorf("copy snapshot failed, '%s'", err.Error())
+		return nil, err
+	}
+
+	return svc.client.GetVolumeWithIsiPath(ctx, isiPath, dstVolumeName, dstVolumeName)
+}
+
 func (svc *isiService) GetSnapshots(ctx context.Context) (isi.SnapshotList, error) {
 	csmlog.WithContext(ctx).Debugf("begin getting all the snapshot  for Isilon")
 	var snapshotList isi.SnapshotList
@@ -1554,10 +1858,15 @@ func (svc *isiService) GetSnapshotNameFromIsiPath(ctx context.Context, snapshotI
 	}
 	// Snapshot isi path format /<ifs>/.snapshot/<snapshot_name>/<volume_path_without_ifs_prefix>
 	// Non System Access Zone /<ifs>/<csi_zone_base_path>/.snapshot/<snapshot_name>/<volume_path_without_ifs_prefix>
-	pathWithoutZonePath := strings.Trim(snapshotIsiPath, zonePath)
+	zonePath = strings.TrimSuffix(zonePath, "/")
+	if !strings.HasPrefix(snapshotIsiPath, zonePath+"/") {
+		csmlog.WithContext(ctx).Debugf("snapshot isilon path '%s' is not under zone path '%s'", snapshotIsiPath, zonePath)
+		return "", fmt.Errorf("invalid snapshot isilon path")
+	}
+	pathWithoutZonePath := strings.TrimPrefix(snapshotIsiPath, zonePath)
 	directories := strings.Split(pathWithoutZonePath, "/")
 	// If there is no snapshot name in snapshot isi path or if it is empty
-	if len(directories) < 2 || directories[2] == "" {
+	if len(directories) < 3 || directories[1] != ".snapshot" || directories[2] == "" {
 		csmlog.WithContext(ctx).Debugf("invalid snapshot isilon path- '%s'", snapshotIsiPath)
 		return "", fmt.Errorf("invalid snapshot isilon path")
 	}

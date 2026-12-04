@@ -688,7 +688,7 @@ func TestString(t *testing.T) {
 		EndpointPort:              "8080",
 		MountEndpoint:             "https://1.2.3.4:8080",
 		EndpointURL:               "https://1.2.3.4:8080",
-		accessZone:                "System",
+		AccessZone:                "System",
 		User:                      "user1",
 		Password:                  "password1",
 		IsiPath:                   "/ifs/data/csi-isilon",
@@ -699,7 +699,7 @@ func TestString(t *testing.T) {
 		isiSvc:                    &isiService{},
 		ReplicationCertificateID:  "replicationCertificateID",
 	}
-	expectedOutput := "ClusterName: cluster1, Endpoint: 1.2.3.4, EndpointPort: 8080, EndpointURL: https://1.2.3.4:8080, User: user1, SkipCertificateValidation: true, IsiPath: /ifs/data/csi-isilon, IsiVolumePathPermissions: 0777, IsDefault: true, IgnoreUnresolvableHosts: true, AccessZone: System, NFSMountFQDN: , isiSvc: &{ <nil>}"
+	expectedOutput := "ClusterName: cluster1, Endpoint: 1.2.3.4, EndpointPort: 8080, EndpointURL: https://1.2.3.4:8080, User: user1, SkipCertificateValidation: true, IsiPath: /ifs/data/csi-isilon, IsiVolumePathPermissions: 0777, IsDefault: true, IgnoreUnresolvableHosts: true, AccessZone: System, NFSMountFQDN: , ZoneAwareQuota: false, isiSvc: &{ <nil>}"
 
 	// Call the function that prints to stdout
 	capturedOutput := clusterConfig.String()

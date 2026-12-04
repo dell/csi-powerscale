@@ -131,7 +131,7 @@ const (
 	// EnvMetricsCollectionCacheTTL is the cache TTL for metrics collection responses
 	EnvMetricsCollectionCacheTTL = "X_CSI_METRICS_COLLECTION_CACHE_TTL"
 
-	// EnvMetricsArrayRateLimit is the OneFS metrics request budget per minute per endpoint
+	// EnvMetricsArrayRateLimit is the OneFS metrics request rate limit per second per endpoint
 	EnvMetricsArrayRateLimit = "X_CSI_METRICS_ARRAY_RATE_LIMIT"
 
 	// EnvMetricsArrayTimeout is the timeout for OneFS metrics calls

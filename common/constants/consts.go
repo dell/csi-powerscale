@@ -102,7 +102,7 @@ const (
 	// DefaultMetricsCollectionCacheTTL is the default cache TTL for metrics responses
 	DefaultMetricsCollectionCacheTTL = 25 * time.Second
 
-	// DefaultMetricsArrayRateLimit is the default OneFS metrics request budget per endpoint per minute
+	// DefaultMetricsArrayRateLimit is the default OneFS metrics request rate limit per endpoint per second
 	DefaultMetricsArrayRateLimit = 100
 
 	// DefaultMetricsArrayTimeout is the default timeout for OneFS metrics calls

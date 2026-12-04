@@ -44,15 +44,13 @@ Feature: NFS Export Transport Security (xprtsec) for mTLS
     And the export should have default xprtsec
     And all mount types should succeed based on cluster configuration
 
-  Scenario: Create export with plaintext-only xprtsec
+  Scenario: Create export with NFSTransportSecurity none omits xprtsec
     Given the cluster nfs_tls_mode is "none:tls:mtls"
     And I have a StorageClass with NFSTransportSecurity "none"
     When I create a volume
     Then the export should be created successfully
-    And the export should have xprtsec "none"
+    And the export should have cluster default xprtsec
     And plaintext mount attempts should succeed
-    And TLS mount attempts should fail
-    And mTLS mount attempts should fail
 
   Scenario: Cluster TLS mode validation - mTLS not supported (SECURITY CRITICAL)
     Given the cluster nfs_tls_mode is "none:tls"

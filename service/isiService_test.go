@@ -36,6 +36,8 @@ import (
 
 func TestCopySnapshot(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Create a new instance of the isiService struct
 	svc := &isiService{
@@ -96,6 +98,8 @@ func TestCopySnapshot(t *testing.T) {
 
 func TestCopyVolume(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Create a new instance of the isiService struct
 	svc := &isiService{
@@ -152,6 +156,8 @@ func TestCopyVolume(t *testing.T) {
 
 func TestCreateVolume(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Create a new instance of the isiService struct
 	svc := &isiService{
@@ -203,6 +209,8 @@ func TestCreateVolume(t *testing.T) {
 
 func TestCreateVolumeWithMetaData(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Create a new instance of the isiService struct
 	svc := &isiService{
@@ -258,6 +266,8 @@ func TestCreateVolumeWithMetaData(t *testing.T) {
 
 func TestCreateWritableSnapshotLookupFailureReturnsError(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 	svc := &isiService{
 		endpoint: "http://localhost:8080",
 		client: &isi.Client{
@@ -286,6 +296,7 @@ func TestGetLicenseByID(t *testing.T) {
 
 	t.Run("returns error from gopowerscale client", func(t *testing.T) {
 		mockClient := &isimocks.Client{}
+		mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 		mockClient.On("Get", mock.Anything, "platform/17/license/licenses", "SNAPSHOTIQ", mock.Anything, mock.Anything, mock.Anything).
 			Return(errors.New("mock error")).Once()
 
@@ -305,6 +316,7 @@ func TestGetLicenseByID(t *testing.T) {
 
 	t.Run("returns license when lookup succeeds", func(t *testing.T) {
 		mockClient := &isimocks.Client{}
+		mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 		mockClient.On("Get", mock.Anything, "platform/17/license/licenses", "SNAPSHOTIQ", mock.Anything, mock.Anything, mock.Anything).
 			Run(func(args mock.Arguments) {
 				resp := args.Get(5).(*apiv17.LicensesResponse)
@@ -412,18 +424,13 @@ func TestGetVolumeQuota(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			svc := &isiService{
-				endpoint: "http://localhost:8080",
-				client: &isi.Client{
-					API: &isimocks.Client{},
-				},
-			}
+			svc, _ := newMockedIsiService()
 
 			if tc.setup != nil {
 				tc.setup(svc)
 			}
 
-			quota, err := svc.GetVolumeQuota(ctx, tc.volName, tc.exportID, tc.accessZone)
+			quota, err := svc.GetVolumeQuota(ctx, tc.volName, tc.exportID, tc.accessZone, quotaModeV1NonZone)
 			if err != nil {
 				if tc.expectedErr == nil {
 					t.Errorf("Unexpected error: %v", err)
@@ -565,18 +572,13 @@ func TestCreateQuota(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			svc := &isiService{
-				endpoint: "http://localhost:8080",
-				client: &isi.Client{
-					API: &isimocks.Client{},
-				},
-			}
+			svc, _ := newMockedIsiService()
 
 			if tc.setup != nil {
 				tc.setup(svc)
 			}
 
-			quotaID, err := svc.CreateQuota(ctx, tc.isiPath, tc.volName, tc.softLimit, tc.advisoryLimit, tc.softGracePrd, tc.sizeInBytes, tc.quotaEnabled)
+			quotaID, err := svc.CreateQuota(ctx, tc.isiPath, tc.volName, tc.softLimit, tc.advisoryLimit, tc.softGracePrd, tc.sizeInBytes, tc.quotaEnabled, "", quotaModeV1NonZone)
 			if err != nil {
 				if tc.expectedErrorContains != "" && !strings.Contains(err.Error(), tc.expectedErrorContains) {
 					t.Errorf("Expected error containing '%s', but got '%v'", tc.expectedErrorContains, err)
@@ -600,6 +602,7 @@ func TestCreateQuota(t *testing.T) {
 
 func TestGetExportsWithParams(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Create a new instance of the isiService struct
 	svc := &isiService{
@@ -657,6 +660,7 @@ func TestGetExportsWithResume(t *testing.T) {
 
 	t.Run("error case", func(t *testing.T) {
 		mockClient := &isimocks.Client{}
+		mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 		svc := &isiService{
 			endpoint: "http://localhost:8080",
 			client:   &isi.Client{API: mockClient},
@@ -670,6 +674,7 @@ func TestGetExportsWithResume(t *testing.T) {
 
 	t.Run("success case", func(t *testing.T) {
 		mockClient := &isimocks.Client{}
+		mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 		svc := &isiService{
 			endpoint: "http://localhost:8080",
 			client:   &isi.Client{API: mockClient},
@@ -687,6 +692,7 @@ func TestGetExportsWithResume(t *testing.T) {
 
 func TestGetVolumeSize(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Create a new instance of the isiService struct
 	svc := &isiService{
@@ -726,6 +732,7 @@ func TestGetVolumeSize(t *testing.T) {
 
 func TestIsIOInProgress(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Create a new instance of the isiService struct
 	svc := &isiService{
@@ -776,6 +783,7 @@ func TestIsIOInProgress(t *testing.T) {
 
 func TestOtherClientsAlreadyAdded(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Create a new instance of the isiService struct
 	svc := &isiService{
@@ -901,6 +909,7 @@ func TestOtherClientsAlreadyAdded(t *testing.T) {
 
 func TestAddExportClientNetworkIdentifierByIDWithZone(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Create a new instance of the isiService struct
 	svc := &isiService{
@@ -1027,6 +1036,7 @@ func TestAddExportClientNetworkIdentifierByIDWithZone(t *testing.T) {
 
 func TestAddExportClientByIDWithZone(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Create a new instance of the isiService struct
 	svc := &isiService{
@@ -1078,6 +1088,7 @@ func TestAddExportClientByIDWithZone(t *testing.T) {
 
 func TestAddExportRootClientByIDWithZone(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Create a new instance of the isiService struct
 	svc := &isiService{
@@ -1127,6 +1138,7 @@ func TestAddExportRootClientByIDWithZone(t *testing.T) {
 
 func TestAddExportReadOnlyClientByIDWithZone(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Create a new instance of the isiService struct
 	svc := &isiService{
@@ -1329,6 +1341,7 @@ func TestAddExportClientByIPWithZoneMultiMode(t *testing.T) {
 
 func TestRemoveExportClientByIDWithZone(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Create a new instance of the isiService struct
 	svc := &isiService{
@@ -1416,12 +1429,7 @@ func TestCreateSnapshot(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			svc := &isiService{
-				endpoint: "http://localhost:8080",
-				client: &isi.Client{
-					API: &isimocks.Client{},
-				},
-			}
+			svc, _ := newMockedIsiService()
 
 			if tc.setup != nil {
 				tc.setup(svc)
@@ -1450,6 +1458,7 @@ func TestCreateSnapshot(t *testing.T) {
 
 func TestDeleteSnapshot(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Create a new instance of the isiService struct
 	svc := &isiService{
@@ -1494,6 +1503,7 @@ func TestDeleteSnapshot(t *testing.T) {
 
 func TestGetSnapshotIsiPathComponents(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Create a new instance of the isiService struct
 	svc := &isiService{
@@ -1549,6 +1559,7 @@ func TestGetSnapshotIsiPathComponents(t *testing.T) {
 
 func TestIsHostAlreadyAdded(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Create a new instance of the isiService struct
 	svc := &isiService{
@@ -1653,6 +1664,7 @@ func TestIsHostAlreadyAdded(t *testing.T) {
 
 func TestGetExportsCountAttachedToNode(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Create a new instance of the isiService struct
 	svc := &isiService{
@@ -1777,12 +1789,7 @@ func TestGetExports(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			svc := &isiService{
-				endpoint: "http://localhost:8080",
-				client: &isi.Client{
-					API: &isimocks.Client{},
-				},
-			}
+			svc, _ := newMockedIsiService()
 
 			if tc.setup != nil {
 				tc.setup(svc)
@@ -1847,12 +1854,7 @@ func TestExportVolumeWithZone(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			svc := &isiService{
-				endpoint: "http://localhost:8080",
-				client: &isi.Client{
-					API: &isimocks.Client{},
-				},
-			}
+			svc, _ := newMockedIsiService()
 
 			if tt.setup != nil {
 				tt.setup(svc)
@@ -1939,19 +1941,14 @@ func TestDeleteQuotaByExportIDWithZone(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			svc := &isiService{
-				endpoint: "http://localhost:8080",
-				client: &isi.Client{
-					API: &isimocks.Client{},
-				},
-			}
+			svc, _ := newMockedIsiService()
 
 			if tt.setup != nil {
 				tt.setup(svc)
 			}
 
 			ctx := context.Background()
-			if err := svc.DeleteQuotaByExportIDWithZone(ctx, tt.args.volName, tt.args.exportID, tt.args.accessZone); (err != nil) != tt.wantErr {
+			if err := svc.DeleteQuotaByExportIDWithZone(ctx, tt.args.volName, tt.args.exportID, tt.args.accessZone, quotaModeV1NonZone); (err != nil) != tt.wantErr {
 				t.Errorf("isiService.DeleteQuotaByExportIDWithZone() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
@@ -2004,19 +2001,14 @@ func TestUpdateQuotaSize(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			svc := &isiService{
-				endpoint: "http://localhost:8080",
-				client: &isi.Client{
-					API: &isimocks.Client{},
-				},
-			}
+			svc, _ := newMockedIsiService()
 
 			if tt.setup != nil {
 				tt.setup(svc)
 			}
 
 			ctx := context.Background()
-			if err := svc.UpdateQuotaSize(ctx, tt.args.quotaID, tt.args.updatedSize, tt.args.updatedSoftLimit, tt.args.updatedAdvisoryLimit, tt.args.softGrace); (err != nil) != tt.wantErr {
+			if err := svc.UpdateQuotaSize(ctx, tt.args.quotaID, tt.args.updatedSize, tt.args.updatedSoftLimit, tt.args.updatedAdvisoryLimit, tt.args.softGrace, "", quotaModeV1NonZone); (err != nil) != tt.wantErr {
 				t.Errorf("isiService.UpdateQuotaSize() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
@@ -2053,12 +2045,7 @@ func TestUnexportByIDWithZone(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			svc := &isiService{
-				endpoint: "http://localhost:8080",
-				client: &isi.Client{
-					API: &isimocks.Client{},
-				},
-			}
+			svc, _ := newMockedIsiService()
 
 			if tt.setup != nil {
 				tt.setup(svc)
@@ -2102,12 +2089,7 @@ func TestDeleteVolume(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			svc := &isiService{
-				endpoint: "http://localhost:8080",
-				client: &isi.Client{
-					API: &isimocks.Client{},
-				},
-			}
+			svc, _ := newMockedIsiService()
 
 			if tt.setup != nil {
 				tt.setup(svc)
@@ -2147,19 +2129,14 @@ func TestClearQuotaByID(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			svc := &isiService{
-				endpoint: "http://localhost:8080",
-				client: &isi.Client{
-					API: &isimocks.Client{},
-				},
-			}
+			svc, _ := newMockedIsiService()
 
 			if tt.setup != nil {
 				tt.setup(svc)
 			}
 
 			ctx := context.Background()
-			if err := svc.ClearQuotaByID(ctx, tt.quotaID); (err != nil) != tt.wantErr {
+			if err := svc.ClearQuotaByID(ctx, tt.quotaID, "", quotaModeV1NonZone); (err != nil) != tt.wantErr {
 				t.Errorf("isiService.ClearQuotaByID() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
@@ -2191,12 +2168,7 @@ func TestTestConnection(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			svc := &isiService{
-				endpoint: "http://localhost:8080",
-				client: &isi.Client{
-					API: &isimocks.Client{},
-				},
-			}
+			svc, _ := newMockedIsiService()
 
 			if tt.setup != nil {
 				tt.setup(svc)
@@ -2277,12 +2249,7 @@ func TestGetVolumeWithIsiPath(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			svc := &isiService{
-				endpoint: "http://localhost:8080",
-				client: &isi.Client{
-					API: &isimocks.Client{},
-				},
-			}
+			svc, _ := newMockedIsiService()
 
 			if tt.setup != nil {
 				tt.setup(svc)
@@ -2304,6 +2271,7 @@ func TestGetVolumeWithIsiPath(t *testing.T) {
 
 func TestRemoveExportClientByIPsWithZone(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Create a new instance of the isiService struct
 	svc := &isiService{
@@ -2397,6 +2365,7 @@ func TestRemoveExportClientByIPsWithZone(t *testing.T) {
 
 func TestAddExportClientsByIDWithZone(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	svc := &isiService{
 		client: &isi.Client{
@@ -2445,6 +2414,7 @@ func TestAddExportClientsByIDWithZone(t *testing.T) {
 
 func TestAddExportRootClientsByIDWithZone(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	svc := &isiService{
 		client: &isi.Client{
@@ -2493,6 +2463,7 @@ func TestAddExportRootClientsByIDWithZone(t *testing.T) {
 
 func TestAddExportReadOnlyClientsByIDWithZone(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	svc := &isiService{
 		client: &isi.Client{
@@ -2541,6 +2512,7 @@ func TestAddExportReadOnlyClientsByIDWithZone(t *testing.T) {
 
 func TestAddExportClientsByIDWithZoneSuccess(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 	svc := &isiService{
 		client: &isi.Client{
 			API: mockClient,
@@ -2566,6 +2538,7 @@ func TestAddExportClientsByIDWithZoneSuccess(t *testing.T) {
 
 func TestAddExportRootClientsByIDWithZoneSuccess(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 	svc := &isiService{
 		client: &isi.Client{
 			API: mockClient,
@@ -2591,6 +2564,7 @@ func TestAddExportRootClientsByIDWithZoneSuccess(t *testing.T) {
 
 func TestAddExportReadOnlyClientsByIDWithZoneSuccess(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 	svc := &isiService{
 		client: &isi.Client{
 			API: mockClient,
@@ -2616,6 +2590,7 @@ func TestAddExportReadOnlyClientsByIDWithZoneSuccess(t *testing.T) {
 
 func TestGetExportsWithLimit_Error(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 	svc := &isiService{
 		endpoint: "http://localhost:8080",
 		client: &isi.Client{
@@ -2632,6 +2607,7 @@ func TestGetExportsWithLimit_Error(t *testing.T) {
 
 func TestGetExportsWithLimit_Success(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 	svc := &isiService{
 		endpoint: "http://localhost:8080",
 		client: &isi.Client{
@@ -2658,6 +2634,7 @@ func TestGetExportsWithLimit_Success(t *testing.T) {
 
 func TestGetFilesystemsWithLimit_InvalidLimit(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 	svc := &isiService{
 		client: &isi.Client{
 			API: mockClient,
@@ -2670,6 +2647,7 @@ func TestGetFilesystemsWithLimit_InvalidLimit(t *testing.T) {
 
 func TestGetFilesystemsWithLimit_ListError(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 	svc := &isiService{
 		client: &isi.Client{
 			API: mockClient,
@@ -2683,6 +2661,7 @@ func TestGetFilesystemsWithLimit_ListError(t *testing.T) {
 
 func TestGetSubDirectoryCount_VolumeNotFound(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 	svc := &isiService{
 		client: &isi.Client{
 			API: mockClient,
@@ -2696,6 +2675,7 @@ func TestGetSubDirectoryCount_VolumeNotFound(t *testing.T) {
 
 func TestGetSubDirectoryCount_Success(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 	svc := &isiService{
 		client: &isi.Client{
 			API: mockClient,
@@ -2726,6 +2706,7 @@ func TestGetSubDirectoryCount_Success(t *testing.T) {
 
 func TestGetSubDirectoryCount_InvalidNlinkType(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 	svc := &isiService{
 		client: &isi.Client{
 			API: mockClient,
@@ -2756,6 +2737,7 @@ func TestGetSubDirectoryCount_InvalidNlinkType(t *testing.T) {
 
 func TestGetSubDirectoryCount_NoNlinkAttribute(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 	svc := &isiService{
 		client: &isi.Client{
 			API: mockClient,
@@ -2786,6 +2768,7 @@ func TestGetSubDirectoryCount_NoNlinkAttribute(t *testing.T) {
 
 func TestGetSubDirectoryCount_GetVolumeError(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 	svc := &isiService{
 		client: &isi.Client{
 			API: mockClient,
@@ -2870,6 +2853,7 @@ func TestSetVolumeGroupOwnershipByPath(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			mockClient := &isimocks.Client{}
+			mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 			svc := &isiService{
 				client: &isi.Client{
 					API: mockClient,
@@ -2914,6 +2898,7 @@ func TestSetVolumeGroupOwnershipByPath(t *testing.T) {
 
 func TestSetVolumeGroupOwnershipByPath_CloneOwnershipChange(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 	svc := &isiService{
 		client: &isi.Client{
 			API: mockClient,
@@ -2946,6 +2931,7 @@ func TestSetVolumeGroupOwnershipByPath_CloneOwnershipChange(t *testing.T) {
 
 func TestSetVolumeGroupOwnershipRecursive_InvalidPath(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 	svc := &isiService{
 		client: &isi.Client{
 			API: mockClient,
@@ -2960,6 +2946,7 @@ func TestSetVolumeGroupOwnershipRecursive_InvalidPath(t *testing.T) {
 
 func TestSetPathGroupOwnership_InvalidPath(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 	svc := &isiService{
 		client: &isi.Client{
 			API: mockClient,
@@ -2975,6 +2962,7 @@ func TestSetPathGroupOwnership_InvalidPath(t *testing.T) {
 
 func TestSetPathGroupOwnership_APIError(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Mock the API to return an error
 	mockClient.On("Put", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(
@@ -2997,6 +2985,7 @@ func TestSetPathGroupOwnership_APIError(t *testing.T) {
 
 func TestSetPathGroupOwnership_SuccessFile(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Mock the API to succeed
 	mockClient.On("Put", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
@@ -3016,6 +3005,7 @@ func TestSetPathGroupOwnership_SuccessFile(t *testing.T) {
 
 func TestSetPathGroupOwnership_SuccessDirectory(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Mock the API to succeed
 	mockClient.On("Put", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
@@ -3035,6 +3025,7 @@ func TestSetPathGroupOwnership_SuccessDirectory(t *testing.T) {
 
 func TestSetVolumeGroupOwnershipRecursive_NoChildren(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Mock the API to return empty children list
 	mockClient.On("Get", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Run(func(args mock.Arguments) {
@@ -3060,6 +3051,7 @@ func TestSetVolumeGroupOwnershipRecursive_NoChildren(t *testing.T) {
 
 func TestSetVolumeGroupOwnershipRecursive_GetChildrenError(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	// Mock the API to return an error
 	mockClient.On("Get", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(
@@ -3082,6 +3074,7 @@ func TestSetVolumeGroupOwnershipRecursive_GetChildrenError(t *testing.T) {
 
 func TestSetVolumeGroupOwnershipRecursive_WithPagination(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	path1 := "/ifs/data/vol1/file1.txt"
 	name1 := "file1.txt"
@@ -3135,6 +3128,7 @@ func TestSetVolumeGroupOwnershipRecursive_WithPagination(t *testing.T) {
 
 func TestSetVolumeGroupOwnershipRecursive_SetOwnershipError(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	path1 := "/ifs/data/vol1/file1.txt"
 	name1 := "file1.txt"
@@ -3172,6 +3166,7 @@ func TestSetVolumeGroupOwnershipRecursive_SetOwnershipError(t *testing.T) {
 
 func TestSetVolumeGroupOwnershipRecursive_Success(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	path1 := "/ifs/data/vol1/file1.txt"
 	name1 := "file1.txt"
@@ -3210,6 +3205,7 @@ func TestSetVolumeGroupOwnershipRecursive_Success(t *testing.T) {
 
 func TestSetVolumeGroupOwnershipRecursive_ChildrenWithNilFields(t *testing.T) {
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	path1 := "/ifs/data/vol1/file1.txt"
 	name1 := "file1.txt"
@@ -3273,6 +3269,7 @@ func TestGetSnapshotTrackingDirName(t *testing.T) {
 func TestGetVolumeMetaData_GetVolumeError(t *testing.T) {
 	ctx := context.Background()
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	svc := &isiService{
 		client: &isi.Client{API: mockClient},
@@ -3289,6 +3286,7 @@ func TestGetVolumeMetaData_GetVolumeError(t *testing.T) {
 func TestGetSnapshotSourceVolumeIsiPath(t *testing.T) {
 	ctx := context.Background()
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	svc := &isiService{
 		client: &isi.Client{API: mockClient},
@@ -3327,6 +3325,7 @@ func TestGetSnapshotSourceVolumeIsiPath(t *testing.T) {
 func TestDeleteWritableSnapshot(t *testing.T) {
 	ctx := context.Background()
 	mockClient := &isimocks.Client{}
+	mockClient.On("APIVersion").Return(uint8(5)).Maybe()
 
 	svc := &isiService{
 		client: &isi.Client{API: mockClient},

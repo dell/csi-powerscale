@@ -1,18 +1,16 @@
-/*
-Copyright (c) 2019-2025 Dell Inc, or its subsidiaries.
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-	http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
-*/
+// Copyright © 2019-2026 Dell Inc. or its subsidiaries. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 package integration_test
 
 import (
@@ -80,12 +78,24 @@ func TestMain(m *testing.M) {
 		os.Exit(0)
 	}
 
-	write, err := os.Create("Powerscale_integration_test_results.xml")
+	featurePath := os.Args[len(os.Args)-2]
+	tagFilter := os.Args[len(os.Args)-1]
+
+	// A single godog run writes every report: JUnit always, plus a human-readable
+	// pretty report when GODOG_PRETTY_LOG names a file.  Running the suite once keeps
+	// real array mutations (and runtime) from doubling and ensures the pretty report
+	// reflects the same execution as the JUnit results.
+	format := "junit:Powerscale_integration_test_results.xml"
+	prettyLog := os.Getenv("GODOG_PRETTY_LOG")
+	if prettyLog != "" {
+		format += ",pretty:" + prettyLog
+	}
+
 	opts := godog.Options{
-		Output: write,
-		Format: "junit",
-		Paths:  []string{os.Args[len(os.Args)-2]},
-		Tags:   os.Args[len(os.Args)-1],
+		Format:   format,
+		Paths:    []string{featurePath},
+		Tags:     tagFilter,
+		NoColors: true,
 	}
 
 	exitVal := godog.TestSuite{
@@ -93,6 +103,9 @@ func TestMain(m *testing.M) {
 		ScenarioInitializer: FeatureContext,
 		Options:             &opts,
 	}.Run()
+	if prettyLog != "" {
+		fmt.Printf("Pretty log written to: %s\n", prettyLog)
+	}
 
 	if st := m.Run(); st > exitVal {
 		exitVal = st
