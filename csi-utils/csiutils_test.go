@@ -22,8 +22,8 @@ import (
 	"os"
 	"testing"
 
-	"github.com/dell/csi-powerscale/v2/common/constants"
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"github.com/dell/csi-powerscale/v2/common/constants"
 	"github.com/stretchr/testify/assert"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -48,13 +48,13 @@ func TestGetNFSClientIP(t *testing.T) {
 		{
 			name: "Valid_Network",
 			allowedNetworks: []string{
-				"10.247.96.0/21",
-				"10.244.0.0/24",
+				"192.0.2.0/24",
+				"203.0.113.0/24",
 			},
 			interfaceAddrsFn: func() ([]net.Addr, error) {
 				return []net.Addr{
 					&net.IPNet{
-						IP:   net.IPv4(10, 244, 0, 0),
+						IP:   net.IPv4(203, 0, 113, 0),
 						Mask: net.CIDRMask(24, 32),
 					},
 				}, nil
@@ -71,7 +71,7 @@ func TestGetNFSClientIP(t *testing.T) {
 		{
 			name: "Invalid_CIDR_Format",
 			allowedNetworks: []string{
-				"10.247.96.999/21", // Invalid CIDR
+				"192.0.2.999/24", // Invalid CIDR
 			},
 			expectError: true,
 		},
