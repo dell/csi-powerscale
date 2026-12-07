@@ -1,18 +1,16 @@
-/*
-Copyright (c) 2025 Dell Inc, or its subsidiaries.
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-	http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
-*/
+// Copyright © 2025-2026 Dell Inc. or its subsidiaries. All Rights Reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 package csiutils
 
@@ -97,7 +95,7 @@ func TestGetNFSClientIP(t *testing.T) {
 		{
 			name: "Valid_Network",
 			allowedNetworks: []string{
-				"10.247.96.0/21",
+				"192.0.2.0/24",
 				"10.244.0.0/24",
 			},
 			interfaceAddrsFn: func() ([]net.Addr, error) {
@@ -129,7 +127,7 @@ func TestGetNFSClientIP(t *testing.T) {
 		{
 			name: "Invalid_CIDR_Format_All_Invalid",
 			allowedNetworks: []string{
-				"10.247.96.999/21", // Invalid CIDR
+				"192.0.2.999/24", // Invalid CIDR
 			},
 			expectError:    true,
 			expectedErrMsg: "no valid networks in allowedNetworks",
@@ -244,47 +242,42 @@ func TestGetNFSClientIP(t *testing.T) {
 			expectedIP:  "10.244.0.55",
 		},
 		{
-			// Real interface data captured live from Kubernetes cluster node
-			// worker-1-kizaqj1qkbiya.domain via:
-			//   kubectl debug node/worker-1-kizaqj1qkbiya.domain -it --image=busybox:1.36 \
-			//     -- sh -c "chroot /host ip -4 -o addr show"
-			// which reported three NICs (ens161, ens192, ens256) each with a real
-			// OS-assigned /21 mask: 10.247.101.41/21, 10.247.101.39/21, 10.247.101.42/21.
+			// Interface data simulating Kubernetes cluster node
+			// worker-1.example.com reporting three NICs (ens161, ens192, ens256) each with an
+			// OS-assigned /21 mask: 198.51.100.41/21, 198.51.100.39/21, 198.51.100.42/21.
 			// allowedNetworks below is deliberately configured with a broader /16 mask
-			// (rather than the real /21), reproducing the exact ECS01G-1144 scenario
-			// against real production node IP addresses.
+			// (rather than the real /21), reproducing the exact ECS01G-1144 scenario.
 			name: "Real_Cluster_Node_Worker1_Mask_Mismatch_ECS01G_1144",
 			allowedNetworks: []string{
-				"10.247.0.0/16",
+				"198.51.0.0/16",
 			},
 			interfaceAddrsFn: func() ([]net.Addr, error) {
 				return []net.Addr{
-					&net.IPNet{IP: net.IPv4(10, 247, 101, 41), Mask: net.CIDRMask(21, 32)}, // ens161
-					&net.IPNet{IP: net.IPv4(10, 247, 101, 39), Mask: net.CIDRMask(21, 32)}, // ens192
-					&net.IPNet{IP: net.IPv4(10, 247, 101, 42), Mask: net.CIDRMask(21, 32)}, // ens256
+					&net.IPNet{IP: net.IPv4(198, 51, 100, 41), Mask: net.CIDRMask(21, 32)}, // ens161
+					&net.IPNet{IP: net.IPv4(198, 51, 100, 39), Mask: net.CIDRMask(21, 32)}, // ens192
+					&net.IPNet{IP: net.IPv4(198, 51, 100, 42), Mask: net.CIDRMask(21, 32)}, // ens256
 				}, nil
 			},
 			expectError: false,
-			expectedIP:  "10.247.101.41",
+			expectedIP:  "198.51.100.41",
 		},
 		{
-			// Real interface data captured live from worker-2-kizaqj1qkbiya.domain
-			// (same kubectl debug node method as above): ens161 10.247.101.43/21,
-			// ens192 10.247.101.40/21, ens256 10.247.101.44/21. allowedNetworks is
-			// configured with a broader /19 (rather than the real /21).
+			// Interface data simulating worker-2.example.com
+			// ens161 198.51.100.43/21, ens192 198.51.100.40/21, ens256 198.51.100.44/21.
+			// allowedNetworks is configured with a broader /19 (rather than the real /21).
 			name: "Real_Cluster_Node_Worker2_Mask_Mismatch_ECS01G_1144",
 			allowedNetworks: []string{
-				"10.247.96.0/19",
+				"198.51.96.0/19",
 			},
 			interfaceAddrsFn: func() ([]net.Addr, error) {
 				return []net.Addr{
-					&net.IPNet{IP: net.IPv4(10, 247, 101, 43), Mask: net.CIDRMask(21, 32)}, // ens161
-					&net.IPNet{IP: net.IPv4(10, 247, 101, 40), Mask: net.CIDRMask(21, 32)}, // ens192
-					&net.IPNet{IP: net.IPv4(10, 247, 101, 44), Mask: net.CIDRMask(21, 32)}, // ens256
+					&net.IPNet{IP: net.IPv4(198, 51, 100, 43), Mask: net.CIDRMask(21, 32)}, // ens161
+					&net.IPNet{IP: net.IPv4(198, 51, 100, 40), Mask: net.CIDRMask(21, 32)}, // ens192
+					&net.IPNet{IP: net.IPv4(198, 51, 100, 44), Mask: net.CIDRMask(21, 32)}, // ens256
 				}, nil
 			},
 			expectError: false,
-			expectedIP:  "10.247.101.43",
+			expectedIP:  "198.51.100.43",
 		},
 		{
 			// Exercises the ip.To4() == nil "continue" branch: an IPv6-only
