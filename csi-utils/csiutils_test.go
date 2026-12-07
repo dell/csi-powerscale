@@ -41,7 +41,7 @@ func TestGetNFSClientIP(t *testing.T) {
 		{
 			name: "Valid_Network",
 			allowedNetworks: []string{
-				"10.247.96.0/21",
+				"192.0.2.0/24",
 				"10.244.0.0/24",
 			},
 			interfaceAddrsFn: func() ([]net.Addr, error) {
@@ -64,7 +64,7 @@ func TestGetNFSClientIP(t *testing.T) {
 		{
 			name: "Invalid_CIDR_Format",
 			allowedNetworks: []string{
-				"10.247.96.999/21", // Invalid CIDR
+				"192.0.2.999/24", // Invalid CIDR
 			},
 			expectError: true,
 		},
