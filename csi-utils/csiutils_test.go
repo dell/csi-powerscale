@@ -22,8 +22,8 @@ import (
 	"os"
 	"testing"
 
-	"github.com/dell/csi-powerscale/v2/common/constants"
 	"github.com/container-storage-interface/spec/lib/go/csi"
+	"github.com/dell/csi-powerscale/v2/common/constants"
 	"github.com/stretchr/testify/assert"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -97,19 +97,19 @@ func TestGetNFSClientIP(t *testing.T) {
 		{
 			name: "Valid_Network",
 			allowedNetworks: []string{
-				"10.247.96.0/21",
-				"10.244.0.0/24",
+				"192.0.2.0/24",
+				"203.0.113.0/24",
 			},
 			interfaceAddrsFn: func() ([]net.Addr, error) {
 				return []net.Addr{
 					&net.IPNet{
-						IP:   net.IPv4(10, 244, 0, 0),
+						IP:   net.IPv4(203, 0, 113, 0),
 						Mask: net.CIDRMask(24, 32),
 					},
 				}, nil
 			},
 			expectError: false,
-			expectedIP:  "10.244.0.0",
+			expectedIP:  "203.0.113.0",
 		},
 		{
 			name: "No_Matching_Network",
@@ -119,7 +119,7 @@ func TestGetNFSClientIP(t *testing.T) {
 			interfaceAddrsFn: func() ([]net.Addr, error) {
 				return []net.Addr{
 					&net.IPNet{
-						IP:   net.IPv4(10, 244, 0, 55),
+						IP:   net.IPv4(203, 0, 113, 55),
 						Mask: net.CIDRMask(24, 32),
 					},
 				}, nil
@@ -129,7 +129,7 @@ func TestGetNFSClientIP(t *testing.T) {
 		{
 			name: "Invalid_CIDR_Format_All_Invalid",
 			allowedNetworks: []string{
-				"10.247.96.999/21", // Invalid CIDR
+				"192.0.2.999/24", // Invalid CIDR
 			},
 			expectError:    true,
 			expectedErrMsg: "no valid networks in allowedNetworks",
@@ -145,20 +145,20 @@ func TestGetNFSClientIP(t *testing.T) {
 		{
 			name: "Mixed_Valid_Invalid_CIDRs",
 			allowedNetworks: []string{
-				"10.244.0.0/24",  // Valid CIDR
+				"203.0.113.0/24", // Valid CIDR
 				"invalid_subnet", // Invalid CIDR - should be skipped with warning
-				"10.244.1.0/24",  // Valid CIDR
+				"203.0.114.0/24", // Valid CIDR
 			},
 			interfaceAddrsFn: func() ([]net.Addr, error) {
 				return []net.Addr{
 					&net.IPNet{
-						IP:   net.IPv4(10, 244, 0, 55),
+						IP:   net.IPv4(203, 0, 113, 55),
 						Mask: net.CIDRMask(24, 32),
 					},
 				}, nil
 			},
 			expectError: false,
-			expectedIP:  "10.244.0.55",
+			expectedIP:  "203.0.113.55",
 		},
 		{
 			name:            "Empty_Network_List",
@@ -166,7 +166,7 @@ func TestGetNFSClientIP(t *testing.T) {
 			interfaceAddrsFn: func() ([]net.Addr, error) {
 				return []net.Addr{
 					&net.IPNet{
-						IP:   net.IPv4(10, 244, 0, 55),
+						IP:   net.IPv4(203, 0, 113, 55),
 						Mask: net.CIDRMask(24, 32),
 					},
 				}, nil
@@ -191,18 +191,18 @@ func TestGetNFSClientIP(t *testing.T) {
 		{
 			name: "IP_Containment_Different_Subnet_Masks_ECS01G_1144",
 			allowedNetworks: []string{
-				"10.244.0.0/16", // Configured as /16
+				"203.0.0.0/16", // Configured as /16
 			},
 			interfaceAddrsFn: func() ([]net.Addr, error) {
 				return []net.Addr{
 					&net.IPNet{
-						IP:   net.IPv4(10, 244, 0, 55), // OS reports /24
+						IP:   net.IPv4(203, 0, 113, 55), // OS reports /24
 						Mask: net.CIDRMask(24, 32),
 					},
 				}, nil
 			},
 			expectError: false, // Should match because 10.244.0.55 is within 10.244.0.0/16
-			expectedIP:  "10.244.0.55",
+			expectedIP:  "203.0.113.55",
 		},
 		{
 			name: "Enhanced_Error_Message_With_Discovered_IPs_ECS01G_1144",
@@ -212,11 +212,11 @@ func TestGetNFSClientIP(t *testing.T) {
 			interfaceAddrsFn: func() ([]net.Addr, error) {
 				return []net.Addr{
 					&net.IPNet{
-						IP:   net.IPv4(10, 244, 0, 55),
+						IP:   net.IPv4(203, 0, 113, 55),
 						Mask: net.CIDRMask(24, 32),
 					},
 					&net.IPNet{
-						IP:   net.IPv4(10, 244, 0, 56),
+						IP:   net.IPv4(203, 0, 113, 56),
 						Mask: net.CIDRMask(24, 32),
 					},
 				}, nil
@@ -224,38 +224,38 @@ func TestGetNFSClientIP(t *testing.T) {
 			expectError:    true,
 			expectedErrMsg: "; discovered IPs:",
 			expectedErrMsgParts: []string{
-				"10.244.0.55",
-				"10.244.0.56",
+				"203.0.113.55",
+				"203.0.113.56",
 			},
 		},
 		{
 			name: "IPAddr_Type_Handling_ECS01G_1144",
 			allowedNetworks: []string{
-				"10.244.0.0/24",
+				"203.0.113.0/24",
 			},
 			interfaceAddrsFn: func() ([]net.Addr, error) {
 				return []net.Addr{
 					&net.IPAddr{
-						IP: net.IPv4(10, 244, 0, 55),
+						IP: net.IPv4(203, 0, 113, 55),
 					},
 				}, nil
 			},
 			expectError: false,
-			expectedIP:  "10.244.0.55",
+			expectedIP:  "203.0.113.55",
 		},
 		{
 			// Real interface data captured live from Kubernetes cluster node
-			// worker-1-kizaqj1qkbiya.domain via:
-			//   kubectl debug node/worker-1-kizaqj1qkbiya.domain -it --image=busybox:1.36 \
+			// worker-1.example.com via:
+			//   kubectl debug node/worker-1.example.com -it --image=busybox:1.36 \
 			//     -- sh -c "chroot /host ip -4 -o addr show"
 			// which reported three NICs (ens161, ens192, ens256) each with a real
-			// OS-assigned /21 mask: 10.247.101.41/21, 10.247.101.39/21, 10.247.101.42/21.
+			// OS-assigned /21 mask: 198.51.100.41/21, 198.51.100.39/21, 198.51.100.42/21.
 			// allowedNetworks below is deliberately configured with a broader /16 mask
 			// (rather than the real /21), reproducing the exact ECS01G-1144 scenario
 			// against real production node IP addresses.
 			name: "Real_Cluster_Node_Worker1_Mask_Mismatch_ECS01G_1144",
 			allowedNetworks: []string{
-				"10.247.0.0/16",
+				"198.51.0.0/16",
 			},
 			interfaceAddrsFn: func() ([]net.Addr, error) {
 				return []net.Addr{
@@ -265,16 +265,16 @@ func TestGetNFSClientIP(t *testing.T) {
 				}, nil
 			},
 			expectError: false,
-			expectedIP:  "10.247.101.41",
+			expectedIP:  "198.51.100.41",
 		},
 		{
-			// Real interface data captured live from worker-2-kizaqj1qkbiya.domain
-			// (same kubectl debug node method as above): ens161 10.247.101.43/21,
-			// ens192 10.247.101.40/21, ens256 10.247.101.44/21. allowedNetworks is
+			// Real interface data captured live from worker-2.example.com
+			// (same kubectl debug node method as above): ens161 198.51.100.43/21,
+			// ens192 198.51.100.40/21, ens256 198.51.100.44/21. allowedNetworks is
 			// configured with a broader /19 (rather than the real /21).
 			name: "Real_Cluster_Node_Worker2_Mask_Mismatch_ECS01G_1144",
 			allowedNetworks: []string{
-				"10.247.96.0/19",
+				"198.51.96.0/19",
 			},
 			interfaceAddrsFn: func() ([]net.Addr, error) {
 				return []net.Addr{
@@ -284,7 +284,7 @@ func TestGetNFSClientIP(t *testing.T) {
 				}, nil
 			},
 			expectError: false,
-			expectedIP:  "10.247.101.43",
+			expectedIP:  "198.51.100.43",
 		},
 		{
 			// Exercises the ip.To4() == nil "continue" branch: an IPv6-only
@@ -293,7 +293,7 @@ func TestGetNFSClientIP(t *testing.T) {
 			// discoveredIPs list since no IPv4 address was found.
 			name: "IPv6_Only_Address_Excluded",
 			allowedNetworks: []string{
-				"10.244.0.0/16",
+				"203.0.0.0/16",
 			},
 			interfaceAddrsFn: func() ([]net.Addr, error) {
 				return []net.Addr{
@@ -312,19 +312,19 @@ func TestGetNFSClientIP(t *testing.T) {
 			// must be safely skipped without panicking.
 			name: "Unsupported_Addr_Type_Skipped",
 			allowedNetworks: []string{
-				"10.244.0.0/16",
+				"203.0.0.0/16",
 			},
 			interfaceAddrsFn: func() ([]net.Addr, error) {
 				return []net.Addr{
 					fakeAddr{},
 					&net.IPNet{
-						IP:   net.IPv4(10, 244, 0, 55),
+						IP:   net.IPv4(203, 0, 113, 55),
 						Mask: net.CIDRMask(24, 32),
 					},
 				}, nil
 			},
 			expectError: false,
-			expectedIP:  "10.244.0.55",
+			expectedIP:  "203.0.113.55",
 		},
 		{
 			// Exercises match-precedence/iteration order: neither the first
@@ -336,16 +336,16 @@ func TestGetNFSClientIP(t *testing.T) {
 			name: "Second_Address_Matches_Second_Network",
 			allowedNetworks: []string{
 				"192.168.1.0/24",
-				"10.244.0.0/16",
+				"203.0.0.0/16",
 			},
 			interfaceAddrsFn: func() ([]net.Addr, error) {
 				return []net.Addr{
-					&net.IPNet{IP: net.IPv4(172, 16, 0, 5), Mask: net.CIDRMask(16, 32)}, // matches neither network
-					&net.IPNet{IP: net.IPv4(10, 244, 5, 9), Mask: net.CIDRMask(24, 32)}, // matches only the second network
+					&net.IPNet{IP: net.IPv4(172, 16, 0, 5), Mask: net.CIDRMask(16, 32)},  // matches neither network
+					&net.IPNet{IP: net.IPv4(203, 0, 113, 9), Mask: net.CIDRMask(24, 32)}, // matches only the second network
 				}, nil
 			},
 			expectError: false,
-			expectedIP:  "10.244.5.9",
+			expectedIP:  "203.0.113.9",
 		},
 	}
 
