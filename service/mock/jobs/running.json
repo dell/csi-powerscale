@@ -52,7 +52,7 @@
           "source_exclude_directories": [],
           "source_include_directories": [],
           "source_root_path": "/ifs/data/new/csi-prov-test-19743d82-192.168.111.25-Five_Minutes",
-          "target_host": "10.247.100.10",
+          "target_host": "192.0.2.10",
           "target_path": "/ifs/data/new/csi-prov-test-19743d82-192.168.111.25-Five_Minutes"
         },
         "policy_action": "sync",
