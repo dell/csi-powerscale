@@ -42,12 +42,12 @@ func TestGetNFSClientIP(t *testing.T) {
 			name: "Valid_Network",
 			allowedNetworks: []string{
 				"192.0.2.0/24",
-				"10.244.0.0/24",
+				"203.0.113.0/24",
 			},
 			interfaceAddrsFn: func() ([]net.Addr, error) {
 				return []net.Addr{
 					&net.IPNet{
-						IP:   net.IPv4(10, 244, 0, 0),
+						IP:   net.IPv4(203, 0, 113, 0),
 						Mask: net.CIDRMask(24, 32),
 					},
 				}, nil
